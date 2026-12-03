@@ -355,7 +355,505 @@ function traceFromNode(hostUniqueId, cableId, fiberNumber) {
     showFiberTraceFromCross(hostObj, cableId, fiberNumber, nodeObj, nodeConn.nodeConn, traceOptions);
 }
 
+/**
+ * Только явная запись onuConnections / mediaConverterConnections.
+ * НЕ ищем хост через incomingFiber+reachability — иначе подтягивается чужой кросс с «Прихода OLT».
+ */
+function findDirectOltEndpointAttachment(endpointUid, endpointType, assignmentProps) {
+    if (!endpointUid || !Array.isArray(objects)) return null;
+    var props = Array.isArray(assignmentProps) ? assignmentProps : [];
+    var hits = [];
+
+    for (var hi = 0; hi < objects.length; hi++) {
+        var slot = objects[hi];
+        if (!slot || !slot.properties || !isFiberHostType(slot.properties.get('type'))) continue;
+        for (var pi = 0; pi < props.length; pi++) {
+            var map = slot.properties.get(props[pi]) || {};
+            var keys = Object.keys(map);
+            for (var ki = 0; ki < keys.length; ki++) {
+                var entry = map[keys[ki]];
+                if (!entry) continue;
+                var hitId = entry.onuId || entry.mediaConverterId || entry.id || null;
+                if (!traceUidEq(hitId, endpointUid)) continue;
+                var parsed = typeof parseFiberConnectionKey === 'function'
+                    ? parseFiberConnectionKey(keys[ki])
+                    : null;
+                if (!parsed || !parsed.cableId || parsed.fiberNumber == null) continue;
+                var cableExists = objects.some(function(c) {
+                    return c.properties && c.properties.get('type') === 'cable' &&
+                        c.properties.get('uniqueId') === parsed.cableId;
+                });
+                if (!cableExists) continue;
+                hits.push({
+                    host: slot,
+                    cableId: parsed.cableId,
+                    fiberNumber: parsed.fiberNumber,
+                    hostType: slot.properties.get('type')
+                });
+            }
+        }
+    }
+    if (!hits.length) return null;
+    // Муфта/опора предпочтительнее кросса (кросс часто только логическая панель).
+    for (var i = 0; i < hits.length; i++) {
+        if (!isCrossLikeHostType(hits[i].hostType)) return hits[i];
+    }
+    return hits[0];
+}
+
+/** На хосте есть реальная активность жилы (сварка/ONU/сплиттер/патч), а не только fiberPorts/oltConnections. */
+function hostHasMeaningfulFiberActivity(hostObj, cableId, fiberNumber, targetOnuId) {
+    if (!hostObj || !hostObj.properties || cableId == null || fiberNumber == null) return false;
+    if (targetOnuId) {
+        var onuMap = hostObj.properties.get('onuConnections') || {};
+        var onuKeys = Object.keys(onuMap);
+        for (var oi = 0; oi < onuKeys.length; oi++) {
+            var oe = onuMap[onuKeys[oi]];
+            if (oe && traceUidEq(oe.onuId, targetOnuId)) return true;
+        }
+    }
+    if (typeof getHostAssignment === 'function') {
+        if (getHostAssignment(hostObj, 'onuConnections', cableId, fiberNumber)) return true;
+        if (getHostAssignment(hostObj, 'splitterConnections', cableId, fiberNumber)) return true;
+        if (getHostAssignment(hostObj, 'mediaConverterConnections', cableId, fiberNumber)) return true;
+        if (getHostAssignment(hostObj, 'nodeConnections', cableId, fiberNumber)) return true;
+    }
+    if (typeof isFiberSplicedAtHost === 'function' && isFiberSplicedAtHost(hostObj, cableId, fiberNumber)) {
+        return true;
+    }
+    if (isCrossLikeHostType(hostObj.properties.get('type')) &&
+        typeof getCrossPortForFiber === 'function' && typeof getCrossPortPatch === 'function') {
+        var portNum = getCrossPortForFiber(hostObj, cableId, fiberNumber);
+        if (portNum != null && getCrossPortPatch(hostObj, portNum)) return true;
+    }
+    if (typeof findSplitterOutputAtHost === 'function' && findSplitterOutputAtHost(hostObj, cableId, fiberNumber)) {
+        return true;
+    }
+    return false;
+}
+
+/**
+ * Убрать из трассы OLT→… кросс/муфту сразу после oltPortConnection,
+ * если на жиле нет реальной активности — только «логическая панель» / фантом прихода.
+ */
+function peelSpuriousOltAttachHostsFromPath(path, targetOnuId) {
+    if (!path || path.length < 3) return path;
+    var out = path.slice();
+    var guard = 0;
+    while (guard++ < 8) {
+        var oltLinkIdx = -1;
+        for (var i = 0; i < out.length; i++) {
+            if (out[i] && out[i].type === 'oltPortConnection') {
+                oltLinkIdx = i;
+                break;
+            }
+        }
+        if (oltLinkIdx < 0 || oltLinkIdx + 1 >= out.length) break;
+        var link = out[oltLinkIdx];
+        var nextIdx = oltLinkIdx + 1;
+        /* Логический порт без кабеля: кабель-шаг без реального cableId — тоже фантом */
+        while (out[nextIdx] && out[nextIdx].type === 'cable' && !out[nextIdx].cable && !out[nextIdx].cableId) {
+            out.splice(nextIdx, 1);
+        }
+        var hostStep = out[nextIdx];
+        if (!hostStep || hostStep.type !== 'object' || !hostStep.object) break;
+        var hostType = hostStep.objectType || (hostStep.object.properties && hostStep.object.properties.get('type'));
+        if (!isFiberHostType(hostType)) break;
+        var cableId = link.cableId;
+        var fiberNumber = link.fiberNumber;
+        /* Есть продолжение ствола (кабель / кросс / сплиттер) — хост часть трассы, не фантом */
+        var afterHost = out.slice(nextIdx + 1);
+        var hasDownstreamTrunk = afterHost.some(function(s) {
+            if (!s) return false;
+            if (s.type === 'cable' || s.type === 'connection' || s.type === 'splitterConnection' ||
+                s.type === 'splitterOutputToHost' || s.type === 'splitterOutputToSplitter') {
+                return true;
+            }
+            if (s.type === 'object' && s.objectType &&
+                s.objectType !== 'onu' && s.objectType !== 'mediaConverter' && s.objectType !== 'olt') {
+                return true;
+            }
+            return false;
+        });
+        if (hasDownstreamTrunk) break;
+        /* Нет feeder-кабеля — хост после OLT только логическая панель */
+        var logicalOnly = cableId == null || fiberNumber == null;
+        if (!logicalOnly && hostHasMeaningfulFiberActivity(hostStep.object, cableId, fiberNumber, targetOnuId)) {
+            break;
+        }
+        out.splice(nextIdx, 1);
+        while (out[nextIdx] && out[nextIdx].type === 'object' && out[nextIdx].object &&
+            getObjectUniqueId(out[nextIdx].object) === getObjectUniqueId(hostStep.object)) {
+            out.splice(nextIdx, 1);
+        }
+    }
+    return out;
+}
+
+/** Прямой логический путь OLT → ONU/МК без чужих кроссов и «Прихода». */
+function buildDirectOltEndpointTracePath(oltObj, portNumber, endpointObj, endpointType) {
+    if (!oltObj || !endpointObj) return null;
+    var oltName = oltObj.properties.get('name') || 'OLT';
+    var endName = endpointObj.properties.get('name') ||
+        (endpointType === 'mediaConverter' ? 'Медиаконвертер' : 'ONU');
+    var portLabel = typeof getOltPortLabel === 'function' ? getOltPortLabel(oltObj, portNumber) : '';
+    var path = [{
+        type: 'start',
+        objectType: 'olt',
+        objectName: oltName,
+        object: oltObj,
+        port: portNumber != null ? portNumber : null
+    }, {
+        type: 'oltPortConnection',
+        cableId: null,
+        fiberNumber: 1,
+        oltName: oltName,
+        portNumber: portNumber,
+        portLabel: portLabel,
+        incoming: false,
+        olt: oltObj
+    }];
+    if (endpointType === 'mediaConverter') {
+        path.push({
+            type: 'object',
+            objectType: 'mediaConverter',
+            objectName: endName,
+            object: endpointObj
+        });
+    } else {
+        path.push({
+            type: 'onuConnection',
+            cableId: null,
+            fiberNumber: 1,
+            onuName: endName,
+            onu: endpointObj,
+            routeIds: []
+        });
+        path.push({
+            type: 'object',
+            objectType: 'onu',
+            objectName: endName,
+            object: endpointObj
+        });
+    }
+    return path;
+}
+
+function showDirectOltPortEndpointTrace(oltObj, oltName, portNumber, endpointObj, endpointType) {
+    var portLabel = getOltPortLabel(oltObj, portNumber);
+    var endName = endpointObj
+        ? (endpointObj.properties.get('name') || (endpointType === 'mediaConverter' ? 'МК' : 'ONU'))
+        : (endpointType === 'mediaConverter' ? 'МК' : 'ONU');
+    if (!endpointObj) {
+        openFiberTraceModal({
+            title: 'Трассировка от OLT',
+            subtitle: formatOltPortDisplay(portNumber, portLabel, true) + ' · ' + (oltName || 'OLT'),
+            bodyHtml: '<p class="trace-intro">OLT «' + escapeHtml(oltName || 'OLT') + '», ' +
+                escapeHtml(formatOltPortDisplay(portNumber, portLabel)) + ' → «' + escapeHtml(endName) + '»</p>'
+        });
+        return;
+    }
+    var path = buildDirectOltEndpointTracePath(oltObj, portNumber, endpointObj, endpointType || 'onu');
+    if (!path) return;
+    var bodyHtml = '<p class="trace-intro">OLT «' + escapeHtml(oltName || 'OLT') + '», ' +
+        escapeHtml(formatOltPortDisplay(portNumber, portLabel)) +
+        ' → «' + escapeHtml(endName) + '» (прямое назначение порта)</p>';
+    var rendered = typeof renderOnePathToTraceHtml === 'function'
+        ? renderOnePathToTraceHtml(path, 1)
+        : { html: '', nextStepNumber: 2 };
+    bodyHtml += '<div class="trace-branch-block" data-branch-index="0">' + rendered.html + '</div>';
+    bodyHtml = (typeof appendFiberTraceExtrasHtmlAsync === 'function')
+        ? null
+        : ((typeof appendFiberTraceExtrasHtml === 'function')
+            ? appendFiberTraceExtrasHtml(bodyHtml, [path])
+            : bodyHtml + ((window.FiberTrace && FiberTrace.buildTraceActionsHtml) ? FiberTrace.buildTraceActionsHtml() : ''));
+    if (typeof appendFiberTraceExtrasHtmlAsync === 'function') {
+        runFiberTraceWithLoading({
+            title: 'Трассировка от OLT',
+            subtitle: formatOltPortDisplay(portNumber, portLabel, true) + ' · ' + (oltName || 'OLT')
+        }, function(ctl) {
+            return (async function() {
+                var html = '<p class="trace-intro">OLT «' + escapeHtml(oltName || 'OLT') + '», ' +
+                    escapeHtml(formatOltPortDisplay(portNumber, portLabel)) +
+                    ' → «' + escapeHtml(endName) + '» (прямое назначение порта)</p>';
+                html += '<div class="trace-branch-block" data-branch-index="0">' + rendered.html + '</div>';
+                html = await appendFiberTraceExtrasHtmlAsync(html, [path], ctl);
+                if (ctl && ctl.isCancelled && ctl.isCancelled()) return;
+                openFiberTraceModal({
+                    title: 'Трассировка от OLT',
+                    subtitle: formatOltPortDisplay(portNumber, portLabel, true) + ' · ' + (oltName || 'OLT'),
+                    bodyHtml: html
+                });
+            })();
+        });
+        return;
+    }
+    openFiberTraceModal({
+        title: 'Трассировка от OLT',
+        subtitle: formatOltPortDisplay(portNumber, portLabel, true) + ' · ' + (oltName || 'OLT'),
+        bodyHtml: bodyHtml,
+        paths: [path]
+    });
+}
+
+/**
+ * GPON ODF: с порта/жилы feeder на кроссе найти исходящую жилу
+ * (mate / сварка / перемычка / единственный разумный trunk на панели).
+ */
+function findGponCrossPanelOutbound(crossObj, inCableId, inFiberNumber) {
+    if (!crossObj || !crossObj.properties || !isCrossLikeHostType(crossObj.properties.get('type'))) {
+        return [];
+    }
+    if (inCableId == null || inFiberNumber == null) return [];
+    var seen = {};
+    var out = [];
+    function pushOut(cableId, fiberNumber, score, via) {
+        if (cableId == null || fiberNumber == null) return;
+        if (String(cableId) === String(inCableId) && Number(fiberNumber) === Number(inFiberNumber)) return;
+        var key = String(cableId) + '-' + Number(fiberNumber);
+        if (seen[key]) {
+            if (score > seen[key].score) seen[key].score = score;
+            return;
+        }
+        var entry = { cableId: cableId, fiberNumber: Number(fiberNumber), score: score, via: via || 'panel' };
+        seen[key] = entry;
+        out.push(entry);
+    }
+
+    if (typeof getCrossPortMateFibers === 'function') {
+        (getCrossPortMateFibers(crossObj, inCableId, inFiberNumber) || []).forEach(function(m) {
+            pushOut(m.cableId, m.fiberNumber, 50, 'mate');
+        });
+    }
+    if (typeof getSplicedFiberGroup === 'function') {
+        (getSplicedFiberGroup(crossObj, inCableId, inFiberNumber) || []).forEach(function(g) {
+            if (!g) return;
+            pushOut(g.cableId, g.fiberNumber, 60, 'splice');
+        });
+    } else {
+        var conns = crossObj.properties.get('fiberConnections') || [];
+        var inFn = Number(inFiberNumber);
+        conns.forEach(function(c) {
+            if (!c || !c.from || !c.to) return;
+            if (String(c.from.cableId) === String(inCableId) && Number(c.from.fiberNumber) === inFn) {
+                pushOut(c.to.cableId, c.to.fiberNumber, 60, 'splice');
+            } else if (String(c.to.cableId) === String(inCableId) && Number(c.to.fiberNumber) === inFn) {
+                pushOut(c.from.cableId, c.from.fiberNumber, 60, 'splice');
+            }
+        });
+    }
+
+    var inPort = typeof getCrossPortForFiber === 'function'
+        ? getCrossPortForFiber(crossObj, inCableId, inFiberNumber)
+        : null;
+    if (inPort != null && typeof getCrossPortPatch === 'function') {
+        var patch = getCrossPortPatch(crossObj, inPort);
+        if (patch && typeof getCrossPortFiberKeys === 'function') {
+            var targetCross = typeof resolveCrossPortPatchHost === 'function'
+                ? resolveCrossPortPatchHost(patch.crossId)
+                : null;
+            var keysHost = targetCross || crossObj;
+            (getCrossPortFiberKeys(keysHost, patch.port) || []).forEach(function(fk) {
+                var parsed = typeof parseFiberPortKey === 'function' ? parseFiberPortKey(fk) : null;
+                if (parsed) pushOut(parsed.cableId, parsed.fiberNumber, 90, patch.intra ? 'intra-patch' : 'patch');
+            });
+        }
+    }
+
+    /* Эвристика панели: другие порты с жилами, уходящими не в OLT */
+    var fiberPorts = crossObj.properties.get('fiberPorts') || {};
+    Object.keys(fiberPorts).forEach(function(key) {
+        var parsed = typeof parseFiberPortKey === 'function' ? parseFiberPortKey(key) : null;
+        if (!parsed) return;
+        if (String(parsed.cableId) === String(inCableId) && Number(parsed.fiberNumber) === Number(inFiberNumber)) return;
+        var score = 10;
+        var cable = objects.find(function(c) {
+            return c.properties && c.properties.get('type') === 'cable' &&
+                c.properties.get('uniqueId') === parsed.cableId;
+        });
+        if (!cable) return;
+        var other = typeof getOtherEndOfCable === 'function'
+            ? getOtherEndOfCable(cable, crossObj)
+            : null;
+        if (other && other.properties && other.properties.get('type') === 'olt') return;
+        if (typeof getHostAssignment === 'function') {
+            if (getHostAssignment(crossObj, 'splitterConnections', parsed.cableId, parsed.fiberNumber)) score += 100;
+            if (getHostAssignment(crossObj, 'onuConnections', parsed.cableId, parsed.fiberNumber)) score += 40;
+        }
+        if (typeof findSplitterOnHostFiber === 'function') {
+            var spHere = findSplitterOnHostFiber(crossObj, parsed.cableId, parsed.fiberNumber, null);
+            if (spHere && spHere.splitter) score += 140;
+        }
+        if (other && other.properties && isFiberHostType(other.properties.get('type'))) {
+            score += 25;
+            if (typeof getHostAssignment === 'function') {
+                if (getHostAssignment(other, 'splitterConnections', parsed.cableId, parsed.fiberNumber)) score += 120;
+                if (getHostAssignment(other, 'onuConnections', parsed.cableId, parsed.fiberNumber)) score += 50;
+            }
+            if (typeof findSplitterOnHostFiber === 'function') {
+                var sp = findSplitterOnHostFiber(other, parsed.cableId, parsed.fiberNumber, null);
+                if (sp && sp.splitter) score += 120;
+            }
+        }
+        pushOut(parsed.cableId, parsed.fiberNumber, score, 'panel-fiber');
+    });
+
+    out.sort(function(a, b) { return b.score - a.score; });
+    return out;
+}
+
+/**
+ * Все физические точки входа PON в сеть: oltConnections, кабели от OLT, assignment.
+ * Нужно, чтобы логическое onuId на порту не подменяло реальный GPON-ствол.
+ */
+function findAllOltPortFeederStarts(oltObj, portNumber) {
+    if (!oltObj || !Array.isArray(objects)) return [];
+    var oltUid = getObjectUniqueId(oltObj);
+    var portNum = portNumber != null ? parseInt(portNumber, 10) : null;
+    var seen = {};
+    var starts = [];
+
+    function addStart(host, cableId, fiberNumber, score, via) {
+        if (!host || !host.properties || cableId == null || fiberNumber == null) return;
+        if (!isFiberHostType(host.properties.get('type')) && host.properties.get('type') !== 'olt') return;
+        var cable = objects.find(function(c) {
+            return c.properties && c.properties.get('type') === 'cable' &&
+                c.properties.get('uniqueId') === cableId;
+        });
+        if (!cable) return;
+        var key = getObjectUniqueId(host) + '|' + cableId + '|' + Number(fiberNumber);
+        if (seen[key]) {
+            if (score > seen[key].score) seen[key].score = score;
+            return;
+        }
+        var entry = {
+            host: host,
+            cableId: cableId,
+            fiberNumber: Number(fiberNumber),
+            score: score || 0,
+            via: via || 'feeder'
+        };
+        /* Бонус: с панели кросса есть куда уйти / сплиттер дальше */
+        if (isCrossLikeHostType(host.properties.get('type')) &&
+            typeof findGponCrossPanelOutbound === 'function') {
+            var outs = findGponCrossPanelOutbound(host, cableId, fiberNumber) || [];
+            if (outs.length && outs[0].score >= 25) entry.score += 80 + Math.min(100, outs[0].score);
+        }
+        if (typeof getHostAssignment === 'function' &&
+            getHostAssignment(host, 'splitterConnections', cableId, fiberNumber)) {
+            entry.score += 150;
+        }
+        seen[key] = entry;
+        starts.push(entry);
+    }
+
+    var ass = (oltObj.properties.get('portAssignments') || {})[String(portNumber)] || null;
+    if (ass && ass.cableId != null && ass.fiberNumber != null) {
+        var assHost = null;
+        if (ass.crossId) {
+            assHost = objects.find(function(o) {
+                return o.properties && isCrossLikeHostType(o.properties.get('type')) &&
+                    traceUidEq(getObjectUniqueId(o), ass.crossId);
+            }) || null;
+        }
+        if (!assHost && typeof resolveOltTraceStartObject === 'function') {
+            assHost = resolveOltTraceStartObject(oltObj, ass.cableId, ass.fiberNumber);
+        }
+        if (assHost) addStart(assHost, ass.cableId, ass.fiberNumber, 200, 'assignment');
+    }
+
+    objects.forEach(function(slot) {
+        if (!slot || !slot.properties || !isFiberHostType(slot.properties.get('type'))) return;
+        var map = slot.properties.get('oltConnections') || {};
+        Object.keys(map).forEach(function(key) {
+            var conn = map[key];
+            if (!conn || !traceUidEq(conn.oltId, oltUid)) return;
+            if (conn.incoming) return;
+            if (portNum != null && conn.portNumber != null && Number(conn.portNumber) !== portNum) return;
+            var parsed = typeof parseFiberConnectionKey === 'function'
+                ? parseFiberConnectionKey(key)
+                : null;
+            if (!parsed || parsed.cableId == null || parsed.fiberNumber == null) return;
+            var score = 120;
+            if (portNum != null && Number(conn.portNumber) === portNum) score += 40;
+            addStart(slot, parsed.cableId, parsed.fiberNumber, score, 'oltConnections');
+        });
+    });
+
+    objects.forEach(function(cab) {
+        if (!cab || !cab.properties || cab.properties.get('type') !== 'cable') return;
+        var fromObj = cab.properties.get('from');
+        var toObj = cab.properties.get('to');
+        var matchPt = typeof traceRouteObjectsMatch === 'function'
+            ? traceRouteObjectsMatch
+            : function(a, b) {
+                return a && b && getObjectUniqueId(a) === getObjectUniqueId(b);
+            };
+        var oltAtFrom = matchPt(fromObj, oltObj);
+        var oltAtTo = matchPt(toObj, oltObj);
+        if (!oltAtFrom && !oltAtTo) return;
+        var host = oltAtFrom ? toObj : fromObj;
+        if (!host || !host.properties || !isFiberHostType(host.properties.get('type'))) return;
+        var cableId = cab.properties.get('uniqueId');
+        var fiberCount = typeof getFiberCount === 'function' ? (getFiberCount(cab) || 1) : 1;
+        /* Feeder PON обычно 1 жила; иначе берём ж1 */
+        addStart(host, cableId, 1, fiberCount === 1 ? 100 : 60, 'olt-cable');
+    });
+
+    starts.sort(function(a, b) { return b.score - a.score; });
+    return starts;
+}
+
+function pathLooksLikeCollapsedOltOnu(path) {
+    if (!path || path.length < 2) return true;
+    var hosts = [];
+    path.forEach(function(it) {
+        if (!it) return;
+        if (it.type === 'start' || it.type === 'object') {
+            if (it.objectType === 'support' || it.objectType === 'attachment' ||
+                it.objectType === 'manhole') return;
+            hosts.push(it.objectType);
+        }
+    });
+    var hasSplitter = hosts.indexOf('splitter') >= 0;
+    var hasCross = hosts.indexOf('cross') >= 0 || hosts.indexOf('sleeve') >= 0 ||
+        hosts.indexOf('spliceCassette') >= 0;
+    if (hasSplitter || (hasCross && hosts.length >= 3)) return false;
+    var onlyOltOnu = hosts.every(function(t) {
+        return t === 'olt' || t === 'onu' || t === 'mediaConverter';
+    });
+    return onlyOltOnu;
+}
+
+/**
+ * Старт трассировки PON-порта по физическому feeder (кросс/кабель).
+ * Без targetOnu — нужны все ветки сплиттера (2+ ONU), а не схлопывание в один конец.
+ */
+function startOltPortFeederTrace(oltObj, oltName, portNumber, startHost, cableId, fiberNumber) {
+    if (!oltObj || !startHost || cableId == null || fiberNumber == null) return false;
+    var cable = objects.find(function(c) {
+        return c.properties && c.properties.get('type') === 'cable' &&
+            c.properties.get('uniqueId') === cableId;
+    });
+    if (!cable) return false;
+    var opts = { traceTowardOnu: true, expandAllSplitterBranches: true };
+    var biasPrev = findOltTraceBiasPrevious(startHost, cableId, fiberNumber, oltObj);
+    if (biasPrev) opts.initialPreviousObject = biasPrev;
+    showFiberTraceFromOLTPort(
+        oltObj, oltName, portNumber, startHost, cableId, fiberNumber, opts, null
+    );
+    return true;
+}
+
 function traceFromOLTPort(oltObj, portNumber) {
+    if (!oltObj || !oltObj.properties || portNumber == null) return;
+    // Сначала подчистить устаревшие назначения (жила снята с кросса и т.п.)
+    if (typeof syncOltLogicalState === 'function') {
+        syncOltLogicalState(oltObj, { save: true });
+    }
+    if (typeof notifyOltFiberAssignmentChanged === 'function') {
+        notifyOltFiberAssignmentChanged();
+    }
     const portAssignments = oltObj.properties.get('portAssignments') || {};
     const ass = portAssignments[String(portNumber)];
     if (!ass) {
@@ -366,80 +864,29 @@ function traceFromOLTPort(oltObj, portNumber) {
         return;
     }
     const oltName = oltObj.properties.get('name') || 'OLT';
-    if (ass.onuId) {
-        var onu = getMapObjectByUid(ass.onuId, 'onu');
-        var onuName = onu ? (onu.properties.get('name') || 'ONU') : 'ONU';
-        var incomingOnu = typeof getDisplayOltIncomingFiber === 'function'
-            ? getDisplayOltIncomingFiber(oltObj)
-            : (oltObj.properties.get('incomingFiber') || null);
-        var traceCableId = incomingOnu && incomingOnu.cableId ? incomingOnu.cableId : null;
-        var traceFiber = incomingOnu && incomingOnu.fiberNumber != null ? incomingOnu.fiberNumber : null;
-        if (!traceCableId && onu) {
-            var onuInc = onu.properties.get('incomingFiber');
-            if (onuInc && onuInc.cableId) {
-                traceCableId = onuInc.cableId;
-                traceFiber = onuInc.fiberNumber;
-            }
-        }
-        if (traceCableId && traceFiber != null) {
-            var startHost = resolveOltTraceStartObject(oltObj, traceCableId, traceFiber);
-            if (!startHost) {
-                showError('Не найдена точка трассировки в ящике для порта OLT.', 'Трассировка');
-                if (currentModalObject && currentModalObject.properties && currentModalObject.properties.get('type') === 'olt') {
-                    showObjectInfo(currentModalObject);
-                }
-                return;
-            }
-            var oltTraceOpts = { traceTowardOnu: true, targetOnuId: getObjectUniqueId(onu) };
-            showFiberTraceFromOLTPort(oltObj, oltName, portNumber, startHost, traceCableId, traceFiber, oltTraceOpts, onu);
+
+    /*
+     * 0) Любой физический feeder этого PON (oltConnections / кабель от OLT / assignment).
+     * Логическое onuId на порту НЕ должно давать схему OLT→ONU в обход кроссов и сплиттера.
+     */
+    var physicalStarts = findAllOltPortFeederStarts(oltObj, portNumber);
+    if (physicalStarts.length) {
+        var best = physicalStarts[0];
+        if (startOltPortFeederTrace(oltObj, oltName, portNumber, best.host, best.cableId, best.fiberNumber)) {
             return;
         }
-        var portLabelOnu = getOltPortLabel(oltObj, portNumber);
-        openFiberTraceModal({
-            title: 'Трассировка от OLT',
-            subtitle: formatOltPortDisplay(portNumber, portLabelOnu, true) + ' · ' + oltName,
-            bodyHtml: '<p class="trace-intro">OLT «' + escapeHtml(oltName) + '», ' +
-                escapeHtml(formatOltPortDisplay(portNumber, portLabelOnu)) + ' → ONU «' + escapeHtml(onuName) + '»</p>'
-        });
-        return;
     }
-    if (ass.mediaConverterId) {
-        var mc = getMapObjectByUid(ass.mediaConverterId, 'mediaConverter');
-        var mcName = mc ? (mc.properties.get('name') || 'Медиаконвертер') : 'Медиаконвертер';
-        var incomingMc = typeof getDisplayOltIncomingFiber === 'function'
-            ? getDisplayOltIncomingFiber(oltObj)
-            : (oltObj.properties.get('incomingFiber') || null);
-        var traceCableIdMc = incomingMc && incomingMc.cableId ? incomingMc.cableId : null;
-        var traceFiberMc = incomingMc && incomingMc.fiberNumber != null ? incomingMc.fiberNumber : null;
-        if (!traceCableIdMc && mc) {
-            var mcInc = mc.properties.get('incomingFiber');
-            if (mcInc && mcInc.cableId) {
-                traceCableIdMc = mcInc.cableId;
-                traceFiberMc = mcInc.fiberNumber;
-            }
-        }
-        if (traceCableIdMc && traceFiberMc != null) {
-            var startHostMc = resolveOltTraceStartObject(oltObj, traceCableIdMc, traceFiberMc, ['mediaConverterConnections']);
-            if (!startHostMc) {
-                showError('Не найдена точка трассировки в ящике для порта OLT.', 'Трассировка');
-                if (currentModalObject && currentModalObject.properties && currentModalObject.properties.get('type') === 'olt') {
-                    showObjectInfo(currentModalObject);
-                }
-                return;
-            }
-            showFiberTraceFromOLTPort(oltObj, oltName, portNumber, startHostMc, traceCableIdMc, traceFiberMc);
-            return;
-        }
-        var portLabelMc = getOltPortLabel(oltObj, portNumber);
-        openFiberTraceModal({
-            title: 'Трассировка от OLT',
-            subtitle: formatOltPortDisplay(portNumber, portLabelMc, true) + ' · ' + oltName,
-            bodyHtml: '<p class="trace-intro">OLT «' + escapeHtml(oltName) + '», ' +
-                escapeHtml(formatOltPortDisplay(portNumber, portLabelMc)) + ' → МК «' + escapeHtml(mcName) + '»</p>'
-        });
-        return;
-    }
+
+    /* 1) Физический feeder на кросс — главный путь GPON (OLT→кросс→кабель→сплиттер→ONU) */
     if (ass.crossId != null && ass.crossPort != null) {
+        if (typeof isOltPortCrossConnected === 'function' && !isOltPortCrossConnected(oltObj, portNumber)) {
+            showWarning('Связь PON-порта с кроссом разорвана (жила больше не на порту). Назначение снято.', 'Данные устарели');
+            if (typeof syncOltLogicalState === 'function') syncOltLogicalState(oltObj, { save: true });
+            if (currentModalObject && currentModalObject.properties && currentModalObject.properties.get('type') === 'olt') {
+                showObjectInfo(currentModalObject);
+            }
+            return;
+        }
         const cross = objects.find(function(o) {
             return o.properties && isCrossLikeHostType(o.properties.get('type')) &&
                 traceUidEq(getObjectUniqueId(o), ass.crossId);
@@ -451,41 +898,149 @@ function traceFromOLTPort(oltObj, portNumber) {
             }
             return;
         }
-        var crossTraceOpts = { traceTowardOnu: true };
-        var crossBiasPrev = findOltTraceBiasPrevious(cross, ass.cableId, ass.fiberNumber, oltObj);
-        if (crossBiasPrev) crossTraceOpts.initialPreviousObject = crossBiasPrev;
-        showFiberTraceFromOLTPort(oltObj, oltName, portNumber, cross, ass.cableId, ass.fiberNumber, crossTraceOpts);
-        return;
-    }
-    const cable = objects.find(c => c.properties && c.properties.get('type') === 'cable' && c.properties.get('uniqueId') === ass.cableId);
-    if (!cable) {
-        showError('Кабель был удалён. Информация обновлена.', 'Данные устарели');
-        if (currentModalObject && currentModalObject.properties && currentModalObject.properties.get('type') === 'olt') {
-            showObjectInfo(currentModalObject);
-        }
-        return;
-    }
-    var startHostDirect = resolveOltTraceStartObject(oltObj, ass.cableId, ass.fiberNumber);
-    if (!startHostDirect) {
-        var oltInCabinet = typeof getObjectCabinetId === 'function' && getObjectCabinetId(oltObj);
-        if (oltInCabinet) {
-            showError('Не найдена точка трассировки в ящике для порта OLT.', 'Трассировка');
+        var traceFiberKey = fiberConnKey(ass.cableId, ass.fiberNumber);
+        var portFiberKeys = typeof getCrossPortFiberKeys === 'function'
+            ? getCrossPortFiberKeys(cross, ass.crossPort)
+            : [];
+        if (portFiberKeys.length && portFiberKeys.indexOf(traceFiberKey) < 0) {
+            showWarning('Жила назначения больше не на порту кросса. Обновите подключение PON.', 'Данные устарели');
+            if (typeof syncOltLogicalState === 'function') syncOltLogicalState(oltObj, { save: true });
             if (currentModalObject && currentModalObject.properties && currentModalObject.properties.get('type') === 'olt') {
                 showObjectInfo(currentModalObject);
             }
             return;
         }
-        startHostDirect = oltObj;
-    }
-    var directTraceOpts = { traceTowardOnu: true };
-    var targetOnuDirect = null;
-    if (ass.onuId) {
-        targetOnuDirect = getMapObjectByUid(ass.onuId, 'onu');
-        if (targetOnuDirect) {
-            directTraceOpts.targetOnuId = getObjectUniqueId(targetOnuDirect);
+        if (!startOltPortFeederTrace(oltObj, oltName, portNumber, cross, ass.cableId, ass.fiberNumber)) {
+            showError('Кабель назначения PON удалён. Информация обновлена.', 'Данные устарели');
+            if (typeof syncOltLogicalState === 'function') syncOltLogicalState(oltObj, { save: true });
+            if (currentModalObject && currentModalObject.properties && currentModalObject.properties.get('type') === 'olt') {
+                showObjectInfo(currentModalObject);
+            }
         }
+        return;
     }
-    showFiberTraceFromOLTPort(oltObj, oltName, portNumber, startHostDirect, ass.cableId, ass.fiberNumber, directTraceOpts, targetOnuDirect);
+
+    /* 2) Feeder-кабель без явного crossPort (прокладка OLT→муфта/кросс) */
+    if (ass.cableId != null && ass.fiberNumber != null && !ass.onuId && !ass.mediaConverterId) {
+        const cable = objects.find(function(c) {
+            return c.properties && c.properties.get('type') === 'cable' &&
+                c.properties.get('uniqueId') === ass.cableId;
+        });
+        if (!cable) {
+            showError('Кабель был удалён. Информация обновлена.', 'Данные устарели');
+            if (currentModalObject && currentModalObject.properties && currentModalObject.properties.get('type') === 'olt') {
+                showObjectInfo(currentModalObject);
+            }
+            return;
+        }
+        var startHostDirect = resolveOltTraceStartObject(oltObj, ass.cableId, ass.fiberNumber);
+        if (!startHostDirect) {
+            var oltInCabinet = typeof getObjectCabinetId === 'function' && getObjectCabinetId(oltObj);
+            if (oltInCabinet) {
+                showError('Не найдена точка трассировки в ящике для порта OLT.', 'Трассировка');
+                if (currentModalObject && currentModalObject.properties && currentModalObject.properties.get('type') === 'olt') {
+                    showObjectInfo(currentModalObject);
+                }
+                return;
+            }
+            startHostDirect = oltObj;
+        }
+        startOltPortFeederTrace(oltObj, oltName, portNumber, startHostDirect, ass.cableId, ass.fiberNumber);
+        return;
+    }
+
+    /* 3) Логический ONU: ищем сплиттер/сеть; прямой OLT→ONU — только если сети нет совсем */
+    if (ass.onuId) {
+        var onu = getMapObjectByUid(ass.onuId, 'onu');
+        var onuUid = onu ? getObjectUniqueId(onu) : ass.onuId;
+
+        /* ONU на выходе сплиттера → ствол от входа сплиттера (и вверх к OLT через prepend) */
+        var spHits = typeof findSplitterOutputsForOnu === 'function' ? findSplitterOutputsForOnu(onuUid) : [];
+        for (var shi = 0; shi < spHits.length; shi++) {
+            var sp = spHits[shi] && spHits[shi].splitter;
+            if (!sp) continue;
+            if (typeof syncSplitterInputFromHost === 'function') syncSplitterInputFromHost(sp);
+            var hostIn = typeof getSplitterHostInputFiber === 'function' ? getSplitterHostInputFiber(sp) : null;
+            if (!hostIn || !hostIn.hostObj || !hostIn.cableId || hostIn.fiberNumber == null) continue;
+            /* Всегда пробуем: порт явно указывает на это ONU */
+            if (startOltPortFeederTrace(oltObj, oltName, portNumber, hostIn.hostObj, hostIn.cableId, hostIn.fiberNumber)) {
+                return;
+            }
+        }
+
+        /* Подняться от хоста ONU к любому feeder OLT на карте */
+        var onuAttach = findDirectOltEndpointAttachment(onuUid, 'onu', ['onuConnections']);
+        if (onuAttach && onuAttach.host) {
+            var againStarts = findAllOltPortFeederStarts(oltObj, portNumber);
+            for (var asi = 0; asi < againStarts.length; asi++) {
+                if (startOltPortFeederTrace(
+                    oltObj, oltName, portNumber,
+                    againStarts[asi].host, againStarts[asi].cableId, againStarts[asi].fiberNumber
+                )) {
+                    return;
+                }
+            }
+            if (onuAttach.cableId != null && onuAttach.fiberNumber != null &&
+                startOltPortFeederTrace(oltObj, oltName, portNumber, onuAttach.host, onuAttach.cableId, onuAttach.fiberNumber)) {
+                return;
+            }
+        }
+
+        var onuInc = onu && onu.properties ? onu.properties.get('incomingFiber') : null;
+        if (onuInc && onuInc.cableId && onuInc.fiberNumber != null) {
+            var dropCableOk = objects.some(function(c) {
+                return c.properties && c.properties.get('type') === 'cable' &&
+                    c.properties.get('uniqueId') === onuInc.cableId;
+            });
+            if (dropCableOk) {
+                var dropHost = resolveOltTraceStartObject(oltObj, onuInc.cableId, onuInc.fiberNumber) || oltObj;
+                if (startOltPortFeederTrace(oltObj, oltName, portNumber, dropHost, onuInc.cableId, onuInc.fiberNumber)) {
+                    return;
+                }
+            }
+        }
+
+        /* Прямой путь только если на карте нет feeder-кабелей этого OLT */
+        if (!findAllOltPortFeederStarts(oltObj, portNumber).length) {
+            showDirectOltPortEndpointTrace(oltObj, oltName, portNumber, onu, 'onu');
+        } else if (typeof showWarning === 'function') {
+            showWarning(
+                'PON-порт назначен на ONU логически, но есть кабели от OLT. Проверьте привязку порта к кроссу и перемычку ODF.',
+                'Трассировка GPON'
+            );
+            var lastTry = findAllOltPortFeederStarts(oltObj, portNumber)[0];
+            if (lastTry) {
+                startOltPortFeederTrace(oltObj, oltName, portNumber, lastTry.host, lastTry.cableId, lastTry.fiberNumber);
+            }
+        }
+        return;
+    }
+    if (ass.mediaConverterId) {
+        var mc = getMapObjectByUid(ass.mediaConverterId, 'mediaConverter');
+        var mcUid = mc ? getObjectUniqueId(mc) : ass.mediaConverterId;
+        if (ass.cableId != null && ass.fiberNumber != null) {
+            var mcFeeder = resolveOltTraceStartObject(oltObj, ass.cableId, ass.fiberNumber);
+            if (mcFeeder && startOltPortFeederTrace(oltObj, oltName, portNumber, mcFeeder, ass.cableId, ass.fiberNumber)) {
+                return;
+            }
+        }
+        var mcAttach = findDirectOltEndpointAttachment(mcUid, 'mediaConverter', ['mediaConverterConnections']);
+        if (mcAttach && mcAttach.host && mcAttach.cableId != null && mcAttach.fiberNumber != null) {
+            showFiberTraceFromOLTPort(
+                oltObj, oltName, portNumber,
+                mcAttach.host, mcAttach.cableId, mcAttach.fiberNumber,
+                { expandAllSplitterBranches: true }, null
+            );
+            return;
+        }
+        showDirectOltPortEndpointTrace(oltObj, oltName, portNumber, mc, 'mediaConverter');
+        return;
+    }
+
+    showWarning('На этот порт нет назначения. Информация обновлена.', 'Данные устарели');
+    if (currentModalObject && currentModalObject.properties && currentModalObject.properties.get('type') === 'olt') {
+        showObjectInfo(currentModalObject);
+    }
 }
 
 function getObjectMapCoordinates(obj) {
@@ -791,17 +1346,74 @@ function findSplitterOutputsForOnu(onuUid) {
     return hits;
 }
 
-function findSplitterOnHostFiber(hostObj, cableId, fiberNumber, targetOnuId) {
+function findSplitterOnHostFiber(hostObj, cableId, fiberNumber, targetOnuId, _opts) {
     if (!hostObj || !cableId || fiberNumber == null) return null;
+    _opts = _opts || {};
+
+    function resolveSp(id) {
+        return typeof resolveSplitterObject === 'function' ? resolveSplitterObject(id) : null;
+    }
+
     var sc = typeof getHostAssignment === 'function'
         ? getHostAssignment(hostObj, 'splitterConnections', cableId, fiberNumber)
         : null;
     if (sc && sc.splitterId) {
-        var spFromConn = typeof resolveSplitterObject === 'function' ? resolveSplitterObject(sc.splitterId) : null;
+        var spFromConn = resolveSp(sc.splitterId);
         if (spFromConn) return { splitter: spFromConn, host: hostObj };
     }
+
+    var fiberGroup = [{ cableId: cableId, fiberNumber: Number(fiberNumber) }];
+    var seenFib = {};
+    seenFib[String(cableId) + ':' + Number(fiberNumber)] = true;
+    function addFiber(cid, fn) {
+        if (cid == null || fn == null || isNaN(Number(fn))) return;
+        var k = String(cid) + ':' + Number(fn);
+        if (seenFib[k]) return;
+        seenFib[k] = true;
+        fiberGroup.push({ cableId: cid, fiberNumber: Number(fn) });
+    }
+    if (typeof getSplicedFiberGroup === 'function') {
+        (getSplicedFiberGroup(hostObj, cableId, fiberNumber) || []).forEach(function(g) {
+            if (g) addFiber(g.cableId, g.fiberNumber);
+        });
+    }
+    if (typeof getCrossPortMateFibers === 'function') {
+        (getCrossPortMateFibers(hostObj, cableId, fiberNumber) || []).forEach(function(m) {
+            if (m) addFiber(m.cableId, m.fiberNumber);
+        });
+    }
+    function fiberInGroup(cid, fn) {
+        if (cid == null || fn == null) return false;
+        return !!seenFib[String(cid) + ':' + Number(fn)];
+    }
+    var hostPort = typeof getCrossPortForFiber === 'function'
+        ? getCrossPortForFiber(hostObj, cableId, fiberNumber)
+        : null;
+
+    /* splitterConnections на любой жиле группы (сварка / mate) — и без targetOnuId */
+    var scMap = hostObj.properties.get('splitterConnections') || {};
+    for (var skey in scMap) {
+        if (!Object.prototype.hasOwnProperty.call(scMap, skey)) continue;
+        if (!scMap[skey] || !scMap[skey].splitterId) continue;
+        var parsed = typeof parseFiberConnectionKey === 'function' ? parseFiberConnectionKey(skey) : null;
+        if (!parsed || !fiberInGroup(parsed.cableId, parsed.fiberNumber)) continue;
+        var spMap = resolveSp(scMap[skey].splitterId);
+        if (!spMap) continue;
+        if (typeof syncSplitterInputFromHost === 'function') syncSplitterInputFromHost(spMap);
+        if (!targetOnuId) return { splitter: spMap, host: hostObj };
+        var outsMap = spMap.properties.get('outputConnections') || [];
+        for (var oj = 0; oj < outsMap.length; oj++) {
+            if (outsMap[oj] && traceUidEq(outsMap[oj].onuId, targetOnuId)) {
+                return { splitter: spMap, host: hostObj };
+            }
+        }
+        return { splitter: spMap, host: hostObj };
+    }
+
     if (window.EmbeddedSplitters && EmbeddedSplitters.isHost(hostObj)) {
         var list = EmbeddedSplitters.getList(hostObj) || [];
+        var portMatched = null;
+        var onuFallback = null;
         for (var ei = 0; ei < list.length; ei++) {
             var rec = list[ei];
             var facade = EmbeddedSplitters.createFacade(hostObj, rec);
@@ -811,41 +1423,97 @@ function findSplitterOnHostFiber(hostObj, cableId, fiberNumber, targetOnuId) {
             if (!inF && rec.inputCableId && rec.inputFiberNumber != null) {
                 inF = { cableId: rec.inputCableId, fiberNumber: rec.inputFiberNumber };
             }
-            if (!inF || inF.cableId !== cableId || Number(inF.fiberNumber) !== Number(fiberNumber)) {
-                if (targetOnuId) {
-                    var outsAny = facade.properties.get('outputConnections') || [];
-                    for (var oa = 0; oa < outsAny.length; oa++) {
-                        if (outsAny[oa] && traceUidEq(outsAny[oa].onuId, targetOnuId)) {
-                            return { splitter: facade, host: hostObj };
-                        }
-                    }
-                }
-                continue;
+            var inputMatches = !!(inF && fiberInGroup(inF.cableId, inF.fiberNumber));
+            if (!inputMatches && hostPort != null && inF && typeof getCrossPortForFiber === 'function') {
+                var inPort = getCrossPortForFiber(hostObj, inF.cableId, inF.fiberNumber);
+                if (inPort != null && Number(inPort) === Number(hostPort)) inputMatches = true;
             }
-            if (!targetOnuId) return { splitter: facade, host: hostObj };
             var outs = facade.properties.get('outputConnections') || [];
+            var hasTargetOnu = false;
+            var hasAnyOnu = false;
             for (var oi = 0; oi < outs.length; oi++) {
-                if (outs[oi] && traceUidEq(outs[oi].onuId, targetOnuId)) {
-                    return { splitter: facade, host: hostObj };
+                if (!outs[oi]) continue;
+                if (outs[oi].onuId) hasAnyOnu = true;
+                if (targetOnuId && traceUidEq(outs[oi].onuId, targetOnuId)) hasTargetOnu = true;
+            }
+            if (inputMatches) {
+                if (!targetOnuId || hasTargetOnu) return { splitter: facade, host: hostObj };
+                return { splitter: facade, host: hostObj };
+            }
+            if (hostPort != null && inF && typeof getCrossPortForFiber === 'function') {
+                var inPort2 = getCrossPortForFiber(hostObj, inF.cableId, inF.fiberNumber);
+                if (inPort2 != null && Number(inPort2) === Number(hostPort) && hasAnyOnu) {
+                    portMatched = { splitter: facade, host: hostObj };
                 }
+            }
+            if (targetOnuId && hasTargetOnu) {
+                onuFallback = { splitter: facade, host: hostObj };
+            } else if (!targetOnuId && hasAnyOnu && !onuFallback) {
+                onuFallback = { splitter: facade, host: hostObj };
+            }
+        }
+        if (portMatched) return portMatched;
+        if (onuFallback && (targetOnuId || list.length === 1)) return onuFallback;
+
+        /*
+         * GPON: сплиттер на кроссе без входной жилы (ещё не свели в схеме).
+         * При трассировке к ONU считаем пришедшую жилу входом — иначе ствол
+         * обрывается на кроссе, хотя сплиттер на панели уже есть.
+         */
+        if (!_opts.skipUnbound) {
+            var unbound = [];
+            for (var ui = 0; ui < list.length; ui++) {
+                var urec = list[ui];
+                var ufac = EmbeddedSplitters.createFacade(hostObj, urec);
+                if (!ufac) continue;
+                if (typeof syncSplitterInputFromHost === 'function') syncSplitterInputFromHost(ufac);
+                var uIn = ufac.properties.get('inputFiber');
+                if (!uIn && urec.inputCableId && urec.inputFiberNumber != null) {
+                    uIn = { cableId: urec.inputCableId, fiberNumber: urec.inputFiberNumber };
+                }
+                if (uIn && uIn.cableId != null && uIn.fiberNumber != null) continue;
+                unbound.push(ufac);
+            }
+            if (unbound.length === 1) {
+                return { splitter: unbound[0], host: hostObj, inferredInput: true };
+            }
+            if (unbound.length > 1 && !targetOnuId) {
+                return { splitter: unbound[0], host: hostObj, inferredInput: true };
             }
         }
     }
-    if (targetOnuId) {
-        var scMap = hostObj.properties.get('splitterConnections') || {};
-        for (var skey in scMap) {
-            if (!scMap[skey] || !scMap[skey].splitterId) continue;
-            var parsed = typeof parseFiberConnectionKey === 'function' ? parseFiberConnectionKey(skey) : null;
-            if (!parsed || parsed.cableId !== cableId) continue;
-            var spAny = typeof resolveSplitterObject === 'function' ? resolveSplitterObject(scMap[skey].splitterId) : null;
-            if (!spAny) continue;
-            if (typeof syncSplitterInputFromHost === 'function') syncSplitterInputFromHost(spAny);
-            var outs2 = spAny.properties.get('outputConnections') || [];
-            for (var oj = 0; oj < outs2.length; oj++) {
-                if (outs2[oj] && traceUidEq(outs2[oj].onuId, targetOnuId)) {
-                    return { splitter: spAny, host: hostObj };
+
+    /* Отдельный объект-сплиттер на карте с inputFiber из группы (сварка/mate) */
+    if (Array.isArray(objects)) {
+        for (var si = 0; si < objects.length; si++) {
+            var sobj = objects[si];
+            if (!sobj || !sobj.properties || sobj.properties.get('type') !== 'splitter') continue;
+            if (window.EmbeddedSplitters && typeof EmbeddedSplitters.isFacade === 'function' &&
+                EmbeddedSplitters.isFacade(sobj)) continue;
+            if (typeof syncSplitterInputFromHost === 'function') syncSplitterInputFromHost(sobj);
+            var sin = sobj.properties.get('inputFiber') ||
+                (typeof getSplitterRootInputFiber === 'function' ? getSplitterRootInputFiber(sobj) : null);
+            if (!sin || !fiberInGroup(sin.cableId, sin.fiberNumber)) continue;
+            if (!targetOnuId) return { splitter: sobj, host: hostObj };
+            var sOuts = sobj.properties.get('outputConnections') || [];
+            for (var so = 0; so < sOuts.length; so++) {
+                if (sOuts[so] && traceUidEq(sOuts[so].onuId, targetOnuId)) {
+                    return { splitter: sobj, host: hostObj };
                 }
             }
+            return { splitter: sobj, host: hostObj };
+        }
+    }
+
+    /* Соседи в шкафу — сплиттер может висеть на другом member */
+    if (!_opts.skipCabinet && typeof collectDropAssignmentHosts === 'function') {
+        var cabHosts = collectDropAssignmentHosts(hostObj) || [];
+        for (var hi = 0; hi < cabHosts.length; hi++) {
+            var ch = cabHosts[hi];
+            if (!ch || ch === hostObj) continue;
+            if (getObjectUniqueId(ch) === getObjectUniqueId(hostObj)) continue;
+            var cabHit = findSplitterOnHostFiber(ch, cableId, fiberNumber, targetOnuId, { skipCabinet: true });
+            if (cabHit) return cabHit;
         }
     }
     return null;
@@ -1305,16 +1973,26 @@ function preferOnuTracePaths(paths, onuUid) {
 }
 
 function buildOltTracePrefixSteps(oltObj, portNumber, startObj, cableId, fiberNumber) {
-    if (!oltObj || !startObj || !cableId || fiberNumber == null) return [];
+    if (!oltObj || !startObj || fiberNumber == null) return [];
     var oltUid = getObjectUniqueId(oltObj);
     var startUid = getObjectUniqueId(startObj);
     if (oltUid && startUid && oltUid === startUid) return [];
 
     var oltName = oltObj.properties.get('name') || 'OLT';
     var portLabel = typeof getOltPortLabel === 'function' ? getOltPortLabel(oltObj, portNumber) : '';
+    // «Приход» только для uplink, не для PON-порта (даже если жила совпала с incomingFiber).
     var incoming = false;
-    var inc = oltObj.properties.get('incomingFiber');
-    if (inc && inc.cableId === cableId && inc.fiberNumber === fiberNumber) incoming = true;
+    var assForPort = (oltObj.properties.get('portAssignments') || {})[String(portNumber)];
+    var isPonPort = !!(assForPort && (assForPort.cableId != null || assForPort.onuId || assForPort.mediaConverterId ||
+        (assForPort.crossId != null && assForPort.crossPort != null)));
+    if (!isPonPort) {
+        var inc = typeof getDisplayOltIncomingFiber === 'function'
+            ? getDisplayOltIncomingFiber(oltObj)
+            : oltObj.properties.get('incomingFiber');
+        if (inc && cableId && inc.cableId === cableId && Number(inc.fiberNumber) === Number(fiberNumber)) {
+            incoming = true;
+        }
+    }
 
     var steps = [{
         type: 'start',
@@ -1324,7 +2002,7 @@ function buildOltTracePrefixSteps(oltObj, portNumber, startObj, cableId, fiberNu
         port: portNumber != null ? portNumber : null
     }, {
         type: 'oltPortConnection',
-        cableId: cableId,
+        cableId: cableId || null,
         fiberNumber: fiberNumber,
         oltName: oltName,
         portNumber: portNumber,
@@ -1333,20 +2011,11 @@ function buildOltTracePrefixSteps(oltObj, portNumber, startObj, cableId, fiberNu
         olt: oltObj
     }];
 
-    var cable = objects.find(function(c) {
+    var cable = cableId ? objects.find(function(c) {
         return c.properties && c.properties.get('type') === 'cable' && c.properties.get('uniqueId') === cableId;
-    });
+    }) : null;
     if (!cable) {
-        if (isFiberHostType(startObj.properties.get('type'))) {
-            var hostTypeOnly = startObj.properties.get('type');
-            steps.push({
-                type: 'object',
-                objectType: hostTypeOnly,
-                objectName: startObj.properties.get('name') || getObjectTypeName(hostTypeOnly),
-                object: startObj,
-                port: (hostTypeOnly === 'cross') ? ((startObj.properties.get('fiberPorts') || {})[cableId + '-' + fiberNumber] || null) : null
-            });
-        }
+        // Без реального кабеля не подсовываем кросс/муфту в префикс — иначе «фантомный» хост.
         return steps;
     }
 
@@ -1357,6 +2026,16 @@ function buildOltTracePrefixSteps(oltObj, portNumber, startObj, cableId, fiberNu
     var toObj = cable.properties.get('to');
     var oltOnCable = matchPt(fromObj, oltObj) || matchPt(toObj, oltObj);
     var hostOnCable = matchPt(fromObj, startObj) || matchPt(toObj, startObj);
+    var hostOnRoute = hostOnCable;
+    if (!hostOnRoute && typeof getCableRoutePointsForTrace === 'function') {
+        var routePts = getCableRoutePointsForTrace(cable) || [];
+        for (var ri = 0; ri < routePts.length; ri++) {
+            if (matchPt(routePts[ri], startObj)) {
+                hostOnRoute = true;
+                break;
+            }
+        }
+    }
 
     if (oltOnCable && hostOnCable) {
         steps.push({
@@ -1368,7 +2047,8 @@ function buildOltTracePrefixSteps(oltObj, portNumber, startObj, cableId, fiberNu
         });
     }
 
-    if (isFiberHostType(startObj.properties.get('type'))) {
+    // Хост в префиксе — только если он реально на этом кабеле (конец или трасса).
+    if (hostOnRoute && startObj.properties && isFiberHostType(startObj.properties.get('type'))) {
         var hostType = startObj.properties.get('type');
         steps.push({
             type: 'object',
@@ -1427,9 +2107,14 @@ function showFiberTraceFromOLTPort(oltObj, oltName, portNumber, startObj, cableI
         if (ctl && ctl.yield) await ctl.yield(16);
         if (ctl && ctl.isCancelled && ctl.isCancelled()) return;
         var opts = traceOptions ? Object.assign({}, traceOptions) : {};
-        if (targetOnu && targetOnu.properties) {
+        /* expandAllSplitterBranches — полная GPON-схема: не сужаем до одного ONU */
+        var expandAll = !!opts.expandAllSplitterBranches;
+        if (targetOnu && targetOnu.properties && !expandAll) {
             opts.targetOnuId = getObjectUniqueId(targetOnu);
             opts.traceTowardOnu = true;
+        } else if (expandAll) {
+            opts.traceTowardOnu = true;
+            delete opts.targetOnuId;
         }
         var biasPrev = findOltTraceBiasPrevious(startObj, cableId, fiberNumber, oltObj);
         if (biasPrev) {
@@ -1448,7 +2133,7 @@ function showFiberTraceFromOLTPort(oltObj, oltName, portNumber, startObj, cableI
                 return prependOltPrefixToPath(p, oltObj, portNumber, startObj, cableId, fiberNumber);
             })
             : [];
-        if (opts.targetOnuId) {
+        if (opts.targetOnuId && !expandAll) {
             displayPaths = filterPathsToTargetOnu(displayPaths, opts.targetOnuId);
             displayPaths = preferOnuTracePaths(displayPaths, opts.targetOnuId);
             if (!displayPaths.some(function(p) { return pathReachesOnu(p, opts.targetOnuId); })) {
@@ -1464,9 +2149,20 @@ function showFiberTraceFromOLTPort(oltObj, oltName, portNumber, startObj, cableI
                 }
             }
         }
+        // Срезать только фантомную панель; ствол кросс→кабель→сплиттер сохраняем.
+        displayPaths = displayPaths.map(function(p) {
+            return peelSpuriousOltAttachHostsFromPath(p, expandAll ? null : (opts.targetOnuId || null));
+        }).filter(function(p) { return p && p.length; });
         if (!displayPaths.length) {
             failFiberTraceLoading('Путь не найден', true);
             return;
+        }
+        /* Отбросить схлопнутые OLT→ONU, если есть ствол с кроссом/сплиттером */
+        if (typeof pathLooksLikeCollapsedOltOnu === 'function') {
+            var richPaths = displayPaths.filter(function(p) {
+                return !pathLooksLikeCollapsedOltOnu(p);
+            });
+            if (richPaths.length) displayPaths = richPaths;
         }
         var portLabel = getOltPortLabel(oltObj, portNumber);
         var bodyHtml = '<p class="trace-intro">OLT «' + escapeHtml(oltName) + '», ' + escapeHtml(formatOltPortDisplay(portNumber, portLabel)) + '</p>';

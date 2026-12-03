@@ -615,6 +615,19 @@ function renderFiberConnectionsVisualization(sleeveObj, connectedCables) {
     const wsKind = isCross ? 'cross' : (isCassette ? 'cassette' : 'sleeve');
     const isEditMode = typeof modalIsEditMode === 'function' ? modalIsEditMode() : !!window.isEditMode;
 
+    // Разовая дочистка ONU/сплиттера без логического OLT (старые «фантомы» после снятия PON).
+    if (!renderFiberConnectionsVisualization._gponOrphanSweepDone &&
+        typeof cleanupGponAssignmentsWithoutOlt === 'function') {
+        renderFiberConnectionsVisualization._gponOrphanSweepDone = true;
+        var orphanRemoved = cleanupGponAssignmentsWithoutOlt({ deferLineRefresh: true }) || {};
+        if (orphanRemoved.onu || orphanRemoved.splitterInputs || orphanRemoved.splitterOutputs) {
+            if (typeof saveData === 'function') saveData();
+            if (typeof updateOnuConnectionLines === 'function') updateOnuConnectionLines();
+            if (typeof updateSplitterConnectionLines === 'function') updateSplitterConnectionLines();
+            if (typeof updateSplitterOutputConnectionLines === 'function') updateSplitterOutputConnectionLines();
+        }
+    }
+
     var containerClass = 'fiber-connections-container fiber-workspace-root fiber-workspace-root--' + wsKind + (isEditMode ? ' fiber-workspace-root--edit' : ' fiber-workspace-root--view');
     let html = '<div class="' + containerClass + '">';
 
@@ -1417,13 +1430,21 @@ function renderFiberConnectionsVisualization(sleeveObj, connectedCables) {
         const hasRbConnection = !!rbConnection && !!rbConnection.radioBridgeId;
         const hasAnyOutConnection = occ.hasAnyOutConnection;
         var oltReachKey = (getObjectUniqueId(sleeveObj) || '') + ':' + fiberConnKey(cableData.cableUniqueId, fiber.number);
-        var needOltReach = isEditMode && !isConnected && !isUsed && !hasAnyOutConnection;
-        if (needOltReach) {
-            if (!Object.prototype.hasOwnProperty.call(oltReachCache, oltReachKey)) {
-                oltReachCache[oltReachKey] = isFiberReachableToOlt(sleeveObj, cableData.cableUniqueId, fiber.number);
+        /*
+         * Нельзя обнулять reachability только потому, что уже есть назначение OLT
+         * (в т.ч. «→ OLT (сеть)»): иначе пропадает чип ONU при живой связи с OLT.
+         */
+        if (hasDirectOltConnection || isOltCableEnd) {
+            oltReachCache[oltReachKey] = true;
+        } else {
+            var needOltReach = isEditMode && !isConnected && !isUsed && !hasAnyOutConnection;
+            if (needOltReach) {
+                if (!Object.prototype.hasOwnProperty.call(oltReachCache, oltReachKey)) {
+                    oltReachCache[oltReachKey] = isFiberReachableToOlt(sleeveObj, cableData.cableUniqueId, fiber.number);
+                }
+            } else if (!Object.prototype.hasOwnProperty.call(oltReachCache, oltReachKey)) {
+                oltReachCache[oltReachKey] = false;
             }
-        } else if (!Object.prototype.hasOwnProperty.call(oltReachCache, oltReachKey)) {
-            oltReachCache[oltReachKey] = false;
         }
         const canConnectToOlt = !!oltReachCache[oltReachKey];
         const oltBlocksSplice = occ.oltBlocksSplice;
@@ -1439,11 +1460,13 @@ function renderFiberConnectionsVisualization(sleeveObj, connectedCables) {
             !hasOnuConnection && !hasSplitterConnection && !hasSplitterOutputAtHost && !oltBlocksSplice && !isCrossPatchLocked;
         const isSpliceSelectable = !isUsed && !isConnected && !hasNodeConnection && !hasMcConnection && !hasRbConnection && !oltBlocksSplice && !hasOnuConnection && !hasSplitterConnection && !isCrossPatchLocked;
         const hasOltRelation = hasDirectOltConnection || isOltCableEnd || canConnectToOlt;
-        const canConnectGponBranch = isEditMode && !isConnected && !isUsed && canConnectToOlt && !isCrossPatchLocked;
+        const canConnectGponBranch = isEditMode && !isConnected && !isUsed && !oltBlocksSplice &&
+            (canConnectToOlt || hasDirectOltConnection) && !isCrossPatchLocked;
         const canShowOltIncoming = isEditMode && !isUsed && !isConnected && !hasOltRelation && !oltBlocksSplice &&
             !hasDirectOltConnection && !hasNodeConnection && !hasMcConnection && !hasRbConnection && !hasOnuConnection &&
             !hasSplitterConnection && !hasSplitterOutputAtHost && !isCrossPatchLocked;
-        const canOfferOnuChip = canConnectGponBranch && !hasOnuConnection && !hasMcConnection && !hasRbConnection;
+        const canOfferOnuChip = canConnectGponBranch && !hasOnuConnection && !hasMcConnection && !hasRbConnection &&
+            !hasSplitterConnection && !hasSplitterOutputAtHost;
         const showGponBranchButtons = canAssignBase && (hasDirectOltConnection || (canConnectToOlt && !isOltCableEnd));
         const oltBlocksNode = isFiberLocalOltNodeBlocked(sleeveObj, cableData.cableUniqueId, fiber.number);
         const canConnectNodeOnHost = isEditMode && !isConnected && !isUsed && !hasNodeConnection &&

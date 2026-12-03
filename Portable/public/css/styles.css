@@ -19118,6 +19118,26 @@ html.cable-split-mode-active #map {
     fill: color-mix(in srgb, var(--bg-card) 84%, var(--accent-warning) 12%);
     stroke: color-mix(in srgb, var(--accent-warning) 48%, var(--border-color));
 }
+.trace-schematic-svg--gpon .trace-sch-endpoint--gpon-mid .trace-sch-ep-card {
+    fill: color-mix(in srgb, var(--bg-card) 90%, #0369a1 8%);
+    stroke: color-mix(in srgb, #0284c7 44%, var(--border-color));
+}
+.trace-schematic-svg--gpon .trace-sch-endpoint--gpon-mid .trace-sch-ep-badge {
+    fill: color-mix(in srgb, #0284c7 22%, var(--bg-card));
+    stroke: color-mix(in srgb, #0284c7 50%, var(--border-color));
+}
+.trace-schematic-svg--gpon .trace-sch-endpoint--gpon-mid .trace-sch-ep-badge-txt {
+    fill: color-mix(in srgb, #0369a1 88%, var(--text-primary));
+}
+.trace-schematic-svg--gpon .trace-sch-len {
+    font-size: 10px;
+    font-weight: 650;
+    fill: var(--text-secondary);
+    paint-order: stroke;
+    stroke: color-mix(in srgb, var(--bg-card) 88%, transparent);
+    stroke-width: 3px;
+    stroke-linejoin: round;
+}
 .trace-schematic-svg--fiberbase .trace-sch-ep-badge {
     fill: color-mix(in srgb, var(--accent-primary) 28%, var(--bg-card));
     stroke: color-mix(in srgb, var(--accent-primary) 50%, var(--border-color));

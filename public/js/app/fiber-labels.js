@@ -1121,6 +1121,10 @@ function updateFiberPort(crossObj, cableId, fiberNumber, portValue) {
         fiberPorts[key] = value;
     } else {
         delete fiberPorts[key];
+        // Сняли жилу с порта кросса — принадлежность к OLT тоже должна пропасть
+        if (typeof clearOltLinkForCrossFiber === 'function') {
+            clearOltLinkForCrossFiber(crossObj, cableId, fiberNumber, { save: false });
+        }
     }
     crossObj.properties.set('fiberPorts', fiberPorts);
     return true;

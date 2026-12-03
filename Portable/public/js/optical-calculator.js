@@ -1977,9 +1977,26 @@
             }
             return setOltPonPortCount(oltObj, ponCount - 1);
         }
-        if (target.connectedCableId) {
-            safeShowWarning('Порт занят кабелем. Сначала отключите кабель.', 'Порты OLT');
-            return false;
+        if (target.connectedCableId || target.connectedFiberNumber != null) {
+            if (typeof window.disconnectOltUplinkPort === 'function') {
+                window.disconnectOltUplinkPort(oltObj, portIndex, { silent: true, skipSave: true });
+                ports = oltObj.properties.get('ports') || [];
+                target = null;
+                for (var ri = 0; ri < ports.length; ri++) {
+                    if (ports[ri] && Number(ports[ri].portIndex) === portIndex) {
+                        target = ports[ri];
+                        break;
+                    }
+                }
+                if (!target) {
+                    buildOltPorts(oltObj);
+                    return true;
+                }
+            }
+            if (target.connectedCableId || target.connectedFiberNumber != null) {
+                safeShowWarning('Порт занят. Сначала нажмите «Отключить».', 'Порты OLT');
+                return false;
+            }
         }
         var def = getOltPortTypeDef(target.portType);
         if (!def) return false;

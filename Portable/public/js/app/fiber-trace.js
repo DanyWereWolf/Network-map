@@ -969,6 +969,9 @@ function traceFiberPathFromObject(startObject, startCableId, startFiberNumber, t
             for (let i = 0; i < group.length; i++) {
                 const g = group[i];
                 if (String(g.cableId) !== String(cableId) || Number(g.fiberNumber) !== fn) {
+                    var gKey = String(g.cableId) + '-' + Number(g.fiberNumber);
+                    /* Не прыгать обратно на уже пройденную жилу (пинг-понг сварки на кроссе) */
+                    if (visitedFibers.has(gKey)) continue;
                     return { cableId: g.cableId, fiberNumber: Number(g.fiberNumber) };
                 }
             }
@@ -978,12 +981,15 @@ function traceFiberPathFromObject(startObject, startCableId, startFiberNumber, t
         const fn2 = Number(fiberNumber);
         for (const conn of connections) {
             if (!conn || !conn.from || !conn.to) continue;
+            var peer = null;
             if (String(conn.from.cableId) === String(cableId) && Number(conn.from.fiberNumber) === fn2) {
-                return { cableId: conn.to.cableId, fiberNumber: Number(conn.to.fiberNumber) };
+                peer = { cableId: conn.to.cableId, fiberNumber: Number(conn.to.fiberNumber) };
+            } else if (String(conn.to.cableId) === String(cableId) && Number(conn.to.fiberNumber) === fn2) {
+                peer = { cableId: conn.from.cableId, fiberNumber: Number(conn.from.fiberNumber) };
             }
-            if (String(conn.to.cableId) === String(cableId) && Number(conn.to.fiberNumber) === fn2) {
-                return { cableId: conn.from.cableId, fiberNumber: Number(conn.from.fiberNumber) };
-            }
+            if (!peer) continue;
+            if (visitedFibers.has(String(peer.cableId) + '-' + Number(peer.fiberNumber))) continue;
+            return peer;
         }
         return null;
     }
@@ -992,6 +998,77 @@ function traceFiberPathFromObject(startObject, startCableId, startFiberNumber, t
         return resolveTraceOtherEnd(cable, currentObj, previousObj, {
             fiberKey: currentCableId + '-' + currentFiberNumber
         });
+    }
+
+    /**
+     * После сварки/mate/panel-hop на хосте: пометить входную жилу и сразу уйти
+     * по новому кабелю. Иначе early-block снова берёт обратную сварку и трасса
+     * зацикливается на первом кроссе (OLT→кросс + «ВЕТВЬ ж1→ж2»).
+     */
+    function egressAfterHostFiberHop(hostObj, fromCableId, fromFiberNumber, toCable, toCableId, toFiberNumber, hopMeta) {
+        if (!hostObj || !toCable || toCableId == null || toFiberNumber == null) return false;
+        visitedFibers.add(String(fromCableId) + '-' + Number(fromFiberNumber));
+        var fiberLabelsHop = hostObj.properties.get('fiberLabels') || {};
+        var hopStep = {
+            type: 'connection',
+            fromCableId: fromCableId,
+            fromFiberNumber: fromFiberNumber,
+            fromLabel: fiberLabelsHop[fromCableId + '-' + fromFiberNumber] || '',
+            fromCableType: currentCable ? currentCable.properties.get('cableType') : null,
+            toCableId: toCableId,
+            toFiberNumber: toFiberNumber,
+            toLabel: fiberLabelsHop[toCableId + '-' + toFiberNumber] || '',
+            toCableType: toCable.properties.get('cableType'),
+            sleeve: hostObj
+        };
+        if (hopMeta) {
+            Object.keys(hopMeta).forEach(function(k) { hopStep[k] = hopMeta[k]; });
+        }
+        path.push(hopStep);
+
+        currentCableId = toCableId;
+        currentFiberNumber = toFiberNumber;
+        currentCable = toCable;
+
+        var far = resolveTraceOtherEnd(toCable, hostObj, null, {
+            fiberKey: toCableId + '-' + toFiberNumber
+        });
+        if (!far && typeof getOtherEndOfCable === 'function') {
+            far = getOtherEndOfCable(toCable, hostObj);
+        }
+        if (far && getObjectUniqueId(far) !== getObjectUniqueId(hostObj) &&
+            !(previousObject && isTraceHopBackToPrevious(far, previousObject)) &&
+            !visitedObjects.has(getObjectUniqueId(far))) {
+            path.push({
+                type: 'cable',
+                cableId: toCableId,
+                cableName: toCable.properties.get('cableName') ||
+                    getCableDescription(toCable.properties.get('cableType')),
+                fiberNumber: toFiberNumber,
+                cable: toCable
+            });
+            path.push({
+                type: 'object',
+                objectType: far.properties.get('type'),
+                objectName: far.properties.get('name') || getObjectTypeName(far.properties.get('type')),
+                object: far,
+                port: (far.properties.get('type') === 'cross')
+                    ? ((far.properties.get('fiberPorts') || {})[toCableId + '-' + toFiberNumber] || null)
+                    : null
+            });
+            previousObject = hostObj;
+            currentObject = far;
+            afterSplitterInputBranch = true;
+            return true;
+        }
+
+        /*
+         * Кабель не увёл с хоста (нет from/to) — остаёмся здесь на новой жиле.
+         * Не ставим afterSplitterInputBranch: хост уже visited, иначе сразу break.
+         * currentObject = хост (важно при вызове из arrival, где current ещё «предыдущий»).
+         */
+        currentObject = hostObj;
+        return true;
     }
 
     const startCable = findCableById(startCableId);
@@ -1063,6 +1140,16 @@ function traceFiberPathFromObject(startObject, startCableId, startFiberNumber, t
                         if (spHostEarly && spHostEarly.splitter) spObjEarly = spHostEarly.splitter;
                     }
                     if (spObjEarly) {
+                        var spInEarly = spObjEarly.properties.get('inputFiber') ||
+                            (typeof getSplitterRootInputFiber === 'function' ? getSplitterRootInputFiber(spObjEarly) : null);
+                        if (!spInEarly || spInEarly.cableId == null) {
+                            try {
+                                spObjEarly.properties.set('inputFiber', {
+                                    cableId: currentCableId,
+                                    fiberNumber: currentFiberNumber
+                                });
+                            } catch (eSpIn) { /* ignore */ }
+                        }
                         var cableToSpEarly = findCableById(currentCableId);
                         var splitterEndEarly = cableToSpEarly ? getOtherEnd(cableToSpEarly, currentObject) : null;
                         var isPhysSpEarly = splitterEndEarly && getObjectUniqueId(splitterEndEarly) === getObjectUniqueId(spObjEarly);
@@ -1080,34 +1167,7 @@ function traceFiberPathFromObject(startObject, startCableId, startFiberNumber, t
                         afterSplitterInputBranch = true;
                         continue;
                     }
-                    /* Drop (ONU/МК/РМ) раньше сварки — иначе конец на кассете вместо МК */
-                    if (tryAppendHostDropTerminals(path, currentObject, currentCableId, currentFiberNumber)) {
-                        break;
-                    }
-                    var spliceEarly = findFiberConnection(currentCableId, currentFiberNumber, currentObject);
-                    if (spliceEarly) {
-                        var nextCableEarly = findCableById(spliceEarly.cableId);
-                        if (nextCableEarly) {
-                            var fiberLabelsEarly = currentObject.properties.get('fiberLabels') || {};
-                            path.push({
-                                type: 'connection',
-                                fromCableId: currentCableId,
-                                fromFiberNumber: currentFiberNumber,
-                                fromLabel: fiberLabelsEarly[currentCableId + '-' + currentFiberNumber] || '',
-                                fromCableType: currentCable ? currentCable.properties.get('cableType') : null,
-                                toCableId: spliceEarly.cableId,
-                                toFiberNumber: spliceEarly.fiberNumber,
-                                toLabel: fiberLabelsEarly[spliceEarly.cableId + '-' + spliceEarly.fiberNumber] || '',
-                                toCableType: nextCableEarly.properties.get('cableType'),
-                                sleeve: currentObject
-                            });
-                            currentCableId = spliceEarly.cableId;
-                            currentFiberNumber = spliceEarly.fiberNumber;
-                            currentCable = nextCableEarly;
-                            previousObject = currentObject;
-                            continue;
-                        }
-                    }
+                    /* GPON feeder: сначала патч/сварка кросса, потом drop — иначе ствол OLT→кросс→кабель обрывается */
                     if (hostTowardType === 'cross' && typeof applyCrossPortPatchTraceContinuation === 'function') {
                         var patchEarly = applyCrossPortPatchTraceContinuation(
                             path, currentObject, currentCableId, currentFiberNumber, currentCable, visitedPatchKeys
@@ -1123,6 +1183,20 @@ function traceFiberPathFromObject(startObject, startCableId, startFiberNumber, t
                             continue;
                         }
                     }
+                    var spliceEarly = findFiberConnection(currentCableId, currentFiberNumber, currentObject);
+                    if (spliceEarly) {
+                        var nextCableEarly = findCableById(spliceEarly.cableId);
+                        if (nextCableEarly && egressAfterHostFiberHop(
+                            currentObject, currentCableId, currentFiberNumber,
+                            nextCableEarly, spliceEarly.cableId, spliceEarly.fiberNumber
+                        )) {
+                            continue;
+                        }
+                    }
+                    /* Drop (ONU/МК/РМ) после продолжения по кроссу — иначе конец на кассете вместо МК */
+                    if (tryAppendHostDropTerminals(path, currentObject, currentCableId, currentFiberNumber)) {
+                        break;
+                    }
                     var hostNodeEarly = tryHandleHostNodeConnectionTrace(
                         path, currentObject, currentCableId, currentFiberNumber, currentCable, previousObject, traceOptions
                     );
@@ -1137,29 +1211,43 @@ function traceFiberPathFromObject(startObject, startCableId, startFiberNumber, t
                     if (hostTowardType === 'cross' && typeof getCrossPortMateFibers === 'function') {
                         var matesEarly = getCrossPortMateFibers(currentObject, currentCableId, currentFiberNumber);
                         if (matesEarly && matesEarly.length) {
-                            var mate0 = matesEarly[0];
-                            var mateCable = findCableById(mate0.cableId);
-                            if (mateCable) {
-                                var fiberLabelsMate = currentObject.properties.get('fiberLabels') || {};
-                                path.push({
-                                    type: 'connection',
-                                    fromCableId: currentCableId,
-                                    fromFiberNumber: currentFiberNumber,
-                                    fromLabel: fiberLabelsMate[currentCableId + '-' + currentFiberNumber] || '',
-                                    fromCableType: currentCable ? currentCable.properties.get('cableType') : null,
-                                    toCableId: mate0.cableId,
-                                    toFiberNumber: mate0.fiberNumber,
-                                    toLabel: fiberLabelsMate[mate0.cableId + '-' + mate0.fiberNumber] || '',
-                                    toCableType: mateCable.properties.get('cableType'),
-                                    sleeve: currentObject
-                                });
-                                currentCableId = mate0.cableId;
-                                currentFiberNumber = mate0.fiberNumber;
-                                currentCable = mateCable;
-                                previousObject = currentObject;
-                                continue;
+                            for (var mi = 0; mi < matesEarly.length; mi++) {
+                                var mate0 = matesEarly[mi];
+                                if (!mate0) continue;
+                                var mateKey = String(mate0.cableId) + '-' + Number(mate0.fiberNumber);
+                                if (visitedFibers.has(mateKey)) continue;
+                                var mateCable = findCableById(mate0.cableId);
+                                if (mateCable && egressAfterHostFiberHop(
+                                    currentObject, currentCableId, currentFiberNumber,
+                                    mateCable, mate0.cableId, mate0.fiberNumber, { gponMateHop: true }
+                                )) {
+                                    break;
+                                }
+                            }
+                            if (mi < matesEarly.length) continue;
+                        }
+                    }
+                    /* GPON ODF: перемычка/trunk на другом порте той же панели */
+                    if (hostTowardType === 'cross' && typeof findGponCrossPanelOutbound === 'function') {
+                        var panelOuts = findGponCrossPanelOutbound(
+                            currentObject, currentCableId, currentFiberNumber
+                        ) || [];
+                        for (var poi = 0; poi < panelOuts.length; poi++) {
+                            var bestOut = panelOuts[poi];
+                            if (!bestOut || bestOut.score < 25) continue;
+                            var outKey = String(bestOut.cableId) + '-' + Number(bestOut.fiberNumber);
+                            if (visitedFibers.has(outKey)) continue;
+                            var outCab = findCableById(bestOut.cableId);
+                            if (!outCab) continue;
+                            if (egressAfterHostFiberHop(
+                                currentObject, currentCableId, currentFiberNumber,
+                                outCab, bestOut.cableId, bestOut.fiberNumber,
+                                { gponPanelHop: bestOut.via || true }
+                            )) {
+                                break;
                             }
                         }
+                        if (poi < panelOuts.length) continue;
                     }
                     if (previousObject && currentCable) {
                         var backHopEarly = getOtherEnd(currentCable, currentObject, previousObject);
@@ -1255,11 +1343,23 @@ function traceFiberPathFromObject(startObject, startCableId, startFiberNumber, t
 
         if (objType === 'splitter') {
             syncSplitterInputFromHost(nextObject);
-            const inputFiber = nextObject.properties.get('inputFiber') || getSplitterRootInputFiber(nextObject) || null;
+            var inputFiber = nextObject.properties.get('inputFiber') || getSplitterRootInputFiber(nextObject) || null;
+            if ((!inputFiber || inputFiber.cableId == null) && traceOptions.traceTowardOnu) {
+                inputFiber = { cableId: currentCableId, fiberNumber: currentFiberNumber };
+                try {
+                    nextObject.properties.set('inputFiber', inputFiber);
+                } catch (eIn2) { /* ignore */ }
+            }
             const outputConnections = nextObject.properties.get('outputConnections') || [];
-            const isInputFiber = !!(inputFiber && inputFiber.cableId &&
+            var isInputFiber = !!(inputFiber && inputFiber.cableId &&
                 String(inputFiber.cableId) === String(currentCableId) &&
                 Number(inputFiber.fiberNumber) === Number(currentFiberNumber));
+            if (!isInputFiber && traceOptions.traceTowardOnu &&
+                (!inputFiber || inputFiber.cableId == null ||
+                    (String(inputFiber.cableId) === String(currentCableId) &&
+                        Number(inputFiber.fiberNumber) === Number(currentFiberNumber)))) {
+                isInputFiber = true;
+            }
             const outputIndexByCable = outputConnections.findIndex(function(o) {
                 return o && o.cableId && String(o.cableId) === String(currentCableId) &&
                     Number(o.fiberNumber) === Number(currentFiberNumber);
@@ -1318,6 +1418,9 @@ function traceFiberPathFromObject(startObject, startCableId, startFiberNumber, t
                                 currentCable = findCableById(currentCableId);
                             }
                         }
+                    } else if (traceOptions.traceTowardOnu) {
+                        /* Пришли на вход: пустые/свободные OUT — конец на сплиттере, не разворот по feeder */
+                        break;
                     } else {
                         var inCable = findCableById(inputFiber.cableId);
                         var inputOtherEnd = inCable ? getOtherEndForSplitterCable(inCable, nextObject, inputFiber.cableId, inputFiber.fiberNumber) : null;
@@ -1464,9 +1567,6 @@ function traceFiberPathFromObject(startObject, startCableId, startFiberNumber, t
             break;
         }
         if (isFiberHostType(objType)) {
-            if (tryAppendHostDropTerminals(path, nextObject, currentCableId, currentFiberNumber)) {
-                break;
-            }
             var hostNodeTrace = tryHandleHostNodeConnectionTrace(path, nextObject, currentCableId, currentFiberNumber, currentCable, currentObject, traceOptions);
             if (hostNodeTrace) {
                 if (hostNodeTrace.action === 'continue') {
@@ -1477,11 +1577,75 @@ function traceFiberPathFromObject(startObject, startCableId, startFiberNumber, t
                 break;
             }
             const fiberKey = `${currentCableId}-${currentFiberNumber}`;
-            if (visitedFibers.has(fiberKey)) break;
-            visitedFibers.add(fiberKey);
+            var fiberAlreadyVisited = visitedFibers.has(fiberKey);
+            if (!fiberAlreadyVisited) visitedFibers.add(fiberKey);
+
+            /* GPON: вход сплиттера важнее сварки/ухода — иначе ствол обрывается на кроссе */
+            var spEnter = null;
+            var scEnter = getHostAssignment(nextObject, 'splitterConnections', currentCableId, currentFiberNumber);
+            if (scEnter && scEnter.splitterId) {
+                spEnter = resolveSplitterObject(scEnter.splitterId);
+            }
+            if (!spEnter && typeof findSplitterOnHostFiber === 'function') {
+                var spHitEnter = findSplitterOnHostFiber(
+                    nextObject, currentCableId, currentFiberNumber,
+                    traceOptions.targetOnuId || null
+                );
+                if (spHitEnter && spHitEnter.splitter) spEnter = spHitEnter.splitter;
+            }
+            if (spEnter) {
+                /* Вход не сведён в схеме — для этой трассы считаем пришедшую жилу входом */
+                var spInNow = spEnter.properties.get('inputFiber') ||
+                    (typeof getSplitterRootInputFiber === 'function' ? getSplitterRootInputFiber(spEnter) : null);
+                if (!spInNow || spInNow.cableId == null || spInNow.fiberNumber == null) {
+                    try {
+                        spEnter.properties.set('inputFiber', {
+                            cableId: currentCableId,
+                            fiberNumber: currentFiberNumber
+                        });
+                    } catch (eInf) { /* facade read-only */ }
+                }
+                path.push({
+                    type: 'splitterConnection',
+                    sleeve: nextObject,
+                    splitter: spEnter,
+                    cableId: currentCableId,
+                    fiberNumber: currentFiberNumber
+                });
+                path.push({
+                    type: 'object',
+                    objectType: 'splitter',
+                    objectName: spEnter.properties.get('name') || 'Сплиттер',
+                    object: spEnter,
+                    port: null
+                });
+                currentObject = spEnter;
+                afterSplitterInputBranch = true;
+                continue;
+            }
+            if (fiberAlreadyVisited) break;
 
             var nextFiber = findFiberConnection(currentCableId, currentFiberNumber, nextObject);
             if (!nextFiber) {
+                /* Патч кросса раньше drop — иначе GPON-ствол обрывается на ONU хоста */
+                if (objType === 'cross' && typeof applyCrossPortPatchTraceContinuation === 'function') {
+                    var patchPreDrop = applyCrossPortPatchTraceContinuation(
+                        path, nextObject, currentCableId, currentFiberNumber, currentCable, visitedPatchKeys
+                    );
+                    if (patchPreDrop) {
+                        if (patchPreDrop.break) break;
+                        currentCableId = patchPreDrop.currentCableId;
+                        currentFiberNumber = patchPreDrop.currentFiberNumber;
+                        currentObject = patchPreDrop.currentObject;
+                        previousObject = patchPreDrop.previousObject;
+                        currentCable = findCableById(currentCableId);
+                        afterSplitterInputBranch = true;
+                        continue;
+                    }
+                }
+                if (tryAppendHostDropTerminals(path, nextObject, currentCableId, currentFiberNumber)) {
+                    break;
+                }
                 if (traceOptions.traceTowardOnu && traceOptions.targetOnuId &&
                     typeof tryAppendOnuAtHostForTrace === 'function' &&
                     tryAppendOnuAtHostForTrace(path, nextObject, currentCableId, currentFiberNumber, traceOptions.targetOnuId)) {
@@ -1648,67 +1812,46 @@ function traceFiberPathFromObject(startObject, startCableId, startFiberNumber, t
                         continue;
                     }
                 }
+                if (objType === 'cross' && typeof findGponCrossPanelOutbound === 'function') {
+                    var panelArrOuts = findGponCrossPanelOutbound(
+                        nextObject, currentCableId, currentFiberNumber
+                    ) || [];
+                    for (var pai = 0; pai < panelArrOuts.length; pai++) {
+                        var arrOut = panelArrOuts[pai];
+                        if (!arrOut || arrOut.score < 25) continue;
+                        var arrKey = String(arrOut.cableId) + '-' + Number(arrOut.fiberNumber);
+                        if (visitedFibers.has(arrKey)) continue;
+                        var arrCab = findCableById(arrOut.cableId);
+                        if (!arrCab) continue;
+                        /* Не уходить обратно на уже пройденный конец, если нет бонуса сплиттера */
+                        var arrFar = typeof getOtherEndOfCable === 'function'
+                            ? getOtherEndOfCable(arrCab, nextObject)
+                            : null;
+                        if (arrFar && visitedObjects.has(getObjectUniqueId(arrFar)) && arrOut.score < 100) {
+                            continue;
+                        }
+                        if (egressAfterHostFiberHop(
+                            nextObject, currentCableId, currentFiberNumber,
+                            arrCab, arrOut.cableId, arrOut.fiberNumber,
+                            { gponPanelHop: arrOut.via || true }
+                        )) {
+                            break;
+                        }
+                    }
+                    if (pai < panelArrOuts.length) continue;
+                }
                 break;
             }
 
             const nextCable = findCableById(nextFiber.cableId);
             if (!nextCable) break;
-
-            const fiberLabels = nextObject.properties.get('fiberLabels') || {};
-            const fromLabel = fiberLabels[`${currentCableId}-${currentFiberNumber}`] || '';
-            const toLabel = fiberLabels[`${nextFiber.cableId}-${nextFiber.fiberNumber}`] || '';
-
-            const fromCableType = currentCable ? currentCable.properties.get('cableType') : null;
-            const toCableType = nextCable ? nextCable.properties.get('cableType') : null;
-
-                        path.push({
-                type: 'connection',
-                fromCableId: currentCableId,
-                fromFiberNumber: currentFiberNumber,
-                fromLabel: fromLabel,
-                fromCableType: fromCableType,
-                toCableId: nextFiber.cableId,
-                toFiberNumber: nextFiber.fiberNumber,
-                toLabel: toLabel,
-                toCableType: toCableType,
-                sleeve: nextObject
-            });
-
-            var spliceFar = getOtherEnd(nextCable, nextObject, currentObject);
-            if (spliceFar && getObjectUniqueId(spliceFar) !== getObjectUniqueId(nextObject) &&
-                !visitedObjects.has(getObjectUniqueId(spliceFar))) {
-                path.push({
-                    type: 'cable',
-                    cableId: nextFiber.cableId,
-                    cableName: nextCable.properties.get('cableName') ||
-                        getCableDescription(nextCable.properties.get('cableType')),
-                    fiberNumber: nextFiber.fiberNumber,
-                    cable: nextCable
-                });
-                path.push({
-                    type: 'object',
-                    objectType: spliceFar.properties.get('type'),
-                    objectName: spliceFar.properties.get('name') ||
-                        getObjectTypeName(spliceFar.properties.get('type')),
-                    object: spliceFar,
-                    port: (spliceFar.properties.get('type') === 'cross')
-                        ? ((spliceFar.properties.get('fiberPorts') || {})[nextFiber.cableId + '-' + nextFiber.fiberNumber] || null)
-                        : null
-                });
-                currentCableId = nextFiber.cableId;
-                currentFiberNumber = nextFiber.fiberNumber;
-                currentCable = nextCable;
-                previousObject = nextObject;
-                currentObject = spliceFar;
-                afterSplitterInputBranch = true;
+            if (egressAfterHostFiberHop(
+                nextObject, currentCableId, currentFiberNumber,
+                nextCable, nextFiber.cableId, nextFiber.fiberNumber
+            )) {
                 continue;
             }
-
-            currentCableId = nextFiber.cableId;
-            currentFiberNumber = nextFiber.fiberNumber;
-            currentCable = nextCable;
-            previousObject = currentObject;
-            currentObject = nextObject;
+            break;
 
                     } else if (objType === 'support' || objType === 'attachment' || objType === 'manhole') {
             var wpMatch = getTraceRouteMatchFn();
@@ -1981,9 +2124,17 @@ function traceAllFiberPathsFromObject(startObject, startCableId, startFiberNumbe
             }
         }
     }
-    const maxExpand = 100;
+    const maxExpand = 120;
+    const maxSplitterDepth = 8;
     var expandedKeys = new Set();
     function expandKey(prefix, sp) { return (prefix.length ? prefix.length + '-' : '') + getObjectUniqueId(sp); }
+    function countSplittersInPath(pathSlice) {
+        var n = 0;
+        for (var si = 0; si < (pathSlice || []).length; si++) {
+            if (pathSlice[si] && pathSlice[si].type === 'object' && pathSlice[si].objectType === 'splitter') n++;
+        }
+        return n;
+    }
     var anyExpanded = true;
     while (anyExpanded) {
         anyExpanded = false;
@@ -2000,6 +2151,7 @@ function traceAllFiberPathsFromObject(startObject, startCableId, startFiberNumbe
             }
             if (splitterIdx < 0 || !splitterObj) continue;
             var prefix = path.slice(0, splitterIdx + 1);
+            if (countSplittersInPath(prefix) > maxSplitterDepth) continue;
             var key = expandKey(prefix, splitterObj);
             if (expandedKeys.has(key)) continue;
             expandedKeys.add(key);
@@ -2125,83 +2277,26 @@ function traceAllFiberPathsFromObject(startObject, startCableId, startFiberNumbe
                         }
                     }
                 } else if (out2.splitterId) {
+                    /* Каскад: только звено к дочернему сплиттеру — его OUT раскроет while-цикл */
                     var targetSplitter = resolveSplitterObject(out2.splitterId);
-                    if (targetSplitter) {
-                        var targetOutputs = targetSplitter.properties.get('outputConnections') || [];
+                    if (targetSplitter && countSplittersInPath(prefix) < maxSplitterDepth) {
                         var midSuffix = [
-                            { type: 'splitterOutputToSplitter', fromSplitter: splitterObj, toSplitter: targetSplitter, outputIndex: oi2 },
-                            { type: 'object', objectType: 'splitter', objectName: targetSplitter.properties.get('name') || 'Сплиттер', object: targetSplitter, port: null }
+                            {
+                                type: 'splitterOutputToSplitter',
+                                fromSplitter: splitterObj,
+                                toSplitter: targetSplitter,
+                                outputIndex: oi2
+                            },
+                            {
+                                type: 'object',
+                                objectType: 'splitter',
+                                objectName: targetSplitter.properties.get('name') || 'Сплиттер',
+                                object: targetSplitter,
+                                port: null
+                            }
                         ];
                         paths.push(prefix.concat(midSuffix));
                         anyExpanded = true;
-                        for (var toi = 0; toi < targetOutputs.length; toi++) {
-                            var tout = targetOutputs[toi];
-                            if (tout && tout.onuId) {
-                                var onuObj2 = objects.find(function(o) { return o.properties && o.properties.get('type') === 'onu' && getObjectUniqueId(o) === tout.onuId; });
-                                if (onuObj2) {
-                                    var onuSuffix2 = typeof buildSplitterOutputToOnuPathSteps === 'function'
-                                        ? buildSplitterOutputToOnuPathSteps(targetSplitter, onuObj2, tout)
-                                        : [
-                                            { type: 'splitterOutputToOnu', splitter: targetSplitter, onuObj: onuObj2, onuName: onuObj2.properties.get('name') || 'ONU' },
-                                            { type: 'object', objectType: 'onu', objectName: onuObj2.properties.get('name') || 'ONU', object: onuObj2, port: null }
-                                        ];
-                                    if (onuSuffix2 && onuSuffix2.length) {
-                                        paths.push(prefix.concat(midSuffix, onuSuffix2));
-                                        anyExpanded = true;
-                                    }
-                                }
-                            } else if (tout && tout.nodeId) {
-                                var nodeSuffix2 = buildSplitterOutputToNodePathSteps(targetSplitter, tout);
-                                if (nodeSuffix2) {
-                                    paths.push(prefix.concat(midSuffix, nodeSuffix2));
-                                    anyExpanded = true;
-                                }
-                            } else if (tout && tout.mediaConverterId) {
-                                var mcSuffix2 = buildSplitterOutputToMediaConverterPathSteps(targetSplitter, tout);
-                                if (mcSuffix2) {
-                                    paths.push(prefix.concat(midSuffix, mcSuffix2));
-                                    anyExpanded = true;
-                                }
-                            } else if (tout && tout.splitterId) {
-                                var sp3 = resolveSplitterObject(tout.splitterId);
-                                if (sp3) {
-                                    var mid2 = midSuffix.concat([
-                                        { type: 'splitterOutputToSplitter', fromSplitter: targetSplitter, toSplitter: sp3 },
-                                        { type: 'object', objectType: 'splitter', objectName: sp3.properties.get('name') || 'Сплиттер', object: sp3, port: null }
-                                    ]);
-                                    var out3 = sp3.properties.get('outputConnections') || [];
-                                    for (var t2 = 0; t2 < out3.length; t2++) {
-                                        if (out3[t2] && out3[t2].onuId) {
-                                            var onu3 = objects.find(function(o) { return o.properties && o.properties.get('type') === 'onu' && getObjectUniqueId(o) === out3[t2].onuId; });
-                                            if (onu3) {
-                                                var onuSuffix3 = typeof buildSplitterOutputToOnuPathSteps === 'function'
-                                                    ? buildSplitterOutputToOnuPathSteps(sp3, onu3, out3[t2])
-                                                    : [
-                                                        { type: 'splitterOutputToOnu', splitter: sp3, onuObj: onu3, onuName: onu3.properties.get('name') || 'ONU' },
-                                                        { type: 'object', objectType: 'onu', objectName: onu3.properties.get('name') || 'ONU', object: onu3, port: null }
-                                                    ];
-                                                if (onuSuffix3 && onuSuffix3.length) {
-                                                    paths.push(prefix.concat(mid2, onuSuffix3));
-                                                    anyExpanded = true;
-                                                }
-                                            }
-                                        } else if (out3[t2] && out3[t2].nodeId) {
-                                            var nodeSuffix3 = buildSplitterOutputToNodePathSteps(sp3, out3[t2]);
-                                            if (nodeSuffix3) {
-                                                paths.push(prefix.concat(mid2, nodeSuffix3));
-                                                anyExpanded = true;
-                                            }
-                                        } else if (out3[t2] && out3[t2].mediaConverterId) {
-                                            var mcSuffix3 = buildSplitterOutputToMediaConverterPathSteps(sp3, out3[t2]);
-                                            if (mcSuffix3) {
-                                                paths.push(prefix.concat(mid2, mcSuffix3));
-                                                anyExpanded = true;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
                     }
                 }
             }

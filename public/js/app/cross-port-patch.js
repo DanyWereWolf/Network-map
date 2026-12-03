@@ -13,7 +13,9 @@ function getCrossPortPatch(crossObj, portNum) {
     if (!entry || entry.crossId == null || entry.port == null) return null;
     var targetPort = parseInt(entry.port, 10);
     if (isNaN(targetPort) || targetPort < 1) return null;
-    return { crossId: String(entry.crossId), port: targetPort };
+    var selfUid = getObjectUniqueId(crossObj);
+    var intra = !!entry.intra || (selfUid != null && String(entry.crossId) === String(selfUid));
+    return { crossId: String(entry.crossId), port: targetPort, intra: intra };
 }
 
 function isCrossPortPatched(crossObj, portNum) {
@@ -182,16 +184,45 @@ function resolveCrossPortPatchHost(crossId) {
     }) || null;
 }
 
-function isCrossPortAvailableForPatch(crossObj, portNum) {
+function isCrossPortAvailableForPatch(crossObj, portNum, opts) {
+    opts = opts || {};
     if (!crossObj || portNum == null) return false;
     var port = parseInt(portNum, 10);
     if (isNaN(port) || port < 1) return false;
     var maxPorts = Math.max(1, parseInt(crossObj.properties.get('crossPorts'), 10) || 24);
     if (port > maxPorts) return false;
     if (isCrossPortPatched(crossObj, port)) return false;
-    if (typeof isCrossPortLinkedToOlt === 'function' && isCrossPortLinkedToOlt(crossObj, port)) return false;
-    if (typeof isCrossPortOltIncomingOccupied === 'function' && isCrossPortOltIncomingOccupied(crossObj, port)) return false;
+    /* Intra-ODF перемычка: PON-порт может быть одной стороной jumper на том же кроссе */
+    var allowOltSide = !!opts.allowOltSide || !!opts.intraCross;
+    if (!allowOltSide && typeof isCrossPortLinkedToOlt === 'function' && isCrossPortLinkedToOlt(crossObj, port)) {
+        return false;
+    }
+    if (typeof isCrossPortOltIncomingOccupied === 'function' && isCrossPortOltIncomingOccupied(crossObj, port)) {
+        return false;
+    }
     return true;
+}
+
+function getConnectableIntraCrossPorts(crossObj, sourcePort) {
+    if (!crossObj || sourcePort == null) return [];
+    var crossPorts = Math.max(1, parseInt(crossObj.properties.get('crossPorts'), 10) || 24);
+    var src = parseInt(sourcePort, 10);
+    var options = [];
+    for (var p = 1; p <= crossPorts; p++) {
+        if (p === src) continue;
+        if (!isCrossPortAvailableForPatch(crossObj, p, { intraCross: true })) continue;
+        var fiberKeys = typeof getCrossPortFiberKeys === 'function' ? getCrossPortFiberKeys(crossObj, p) : [];
+        var fiberHint = fiberKeys.length ? ' · волокно на порту' : '';
+        var oltHint = (typeof isCrossPortLinkedToOlt === 'function' && isCrossPortLinkedToOlt(crossObj, p))
+            ? ' · PON OLT'
+            : '';
+        options.push({
+            portNumber: p,
+            label: 'Порт ' + p + fiberHint + oltHint,
+            intra: true
+        });
+    }
+    return options;
 }
 
 function getConnectableCrossPortsForPatch(crossObj, sourceCross, sourcePort) {
@@ -199,7 +230,11 @@ function getConnectableCrossPortsForPatch(crossObj, sourceCross, sourcePort) {
     var crossPorts = Math.max(1, parseInt(crossObj.properties.get('crossPorts'), 10) || 24);
     var sourceUid = getObjectUniqueId(sourceCross);
     var targetUid = getObjectUniqueId(crossObj);
-    if (!targetUid || targetUid === sourceUid) return [];
+    if (!targetUid) return [];
+    /* Тот же кросс — перемычка портов панели (GPON ODF) */
+    if (targetUid === sourceUid) {
+        return getConnectableIntraCrossPorts(crossObj, sourcePort);
+    }
     var options = [];
     for (var p = 1; p <= crossPorts; p++) {
         if (!isCrossPortAvailableForPatch(crossObj, p)) continue;
@@ -220,24 +255,44 @@ function connectCrossPorts(crossA, portA, crossB, portB) {
     if (isNaN(portA) || isNaN(portB) || portA < 1 || portB < 1) return false;
     var uidA = getObjectUniqueId(crossA);
     var uidB = getObjectUniqueId(crossB);
-    if (!uidA || !uidB || uidA === uidB) {
-        if (typeof showError === 'function') showError('Выберите порты на разных кроссах.', 'Кроссировка');
+    if (!uidA || !uidB) {
+        if (typeof showError === 'function') showError('Кросс не найден.', 'Кроссировка');
         return false;
     }
-    if (!isCrossPortAvailableForPatch(crossA, portA)) {
-        if (typeof showError === 'function') showError('Исходный порт ' + portA + ' занят или недоступен для кроссировки.', 'Порт занят');
+    var intra = uidA === uidB;
+    if (intra && portA === portB) {
+        if (typeof showError === 'function') showError('Выберите два разных порта на панели кросса.', 'Кроссировка');
         return false;
     }
-    if (!isCrossPortAvailableForPatch(crossB, portB)) {
-        if (typeof showError === 'function') showError('Целевой порт ' + portB + ' занят или недоступен для кроссировки.', 'Порт занят');
+    var availOpts = intra ? { intraCross: true, allowOltSide: true } : {};
+    if (!isCrossPortAvailableForPatch(crossA, portA, availOpts)) {
+        if (typeof showError === 'function') {
+            showError(
+                intra
+                    ? ('Порт ' + portA + ' недоступен для перемычки (уже кроссирован).')
+                    : ('Исходный порт ' + portA + ' занят или недоступен для кроссировки.'),
+                'Порт занят'
+            );
+        }
+        return false;
+    }
+    if (!isCrossPortAvailableForPatch(crossB, portB, availOpts)) {
+        if (typeof showError === 'function') {
+            showError(
+                intra
+                    ? ('Порт ' + portB + ' недоступен для перемычки (уже кроссирован).')
+                    : ('Целевой порт ' + portB + ' занят или недоступен для кроссировки.'),
+                'Порт занят'
+            );
+        }
         return false;
     }
     var patchesA = Object.assign({}, getCrossPortPatches(crossA));
-    var patchesB = Object.assign({}, getCrossPortPatches(crossB));
-    patchesA[String(portA)] = { crossId: uidB, port: portB };
-    patchesB[String(portB)] = { crossId: uidA, port: portA };
+    var patchesB = intra ? patchesA : Object.assign({}, getCrossPortPatches(crossB));
+    patchesA[String(portA)] = { crossId: uidB, port: portB, intra: !!intra };
+    patchesB[String(portB)] = { crossId: uidA, port: portA, intra: !!intra };
     crossA.properties.set('crossPortPatches', patchesA);
-    crossB.properties.set('crossPortPatches', patchesB);
+    if (!intra) crossB.properties.set('crossPortPatches', patchesB);
     if (typeof saveData === 'function') saveData();
     return true;
 }
@@ -357,8 +412,17 @@ function startCrossPortPatchFromScheme(crossObj, portNumber, opts) {
         }
         return;
     }
-    if (!isCrossPortAvailableForPatch(crossObj, portNumber)) {
-        if (typeof showError === 'function') showError('Порт ' + portNumber + ' занят (кроссировка, PON или волокно).', 'Порт недоступен');
+    /* PON-порт можно кроссировать только перемычкой на другой порт ЭТОГО же кросса (GPON ODF) */
+    var oltPort = typeof isCrossPortLinkedToOlt === 'function' && isCrossPortLinkedToOlt(crossObj, portNumber);
+    if (!isCrossPortAvailableForPatch(crossObj, portNumber, { allowOltSide: !!oltPort, intraCross: !!oltPort })) {
+        if (typeof showError === 'function') {
+            showError(
+                oltPort
+                    ? ('Порт ' + portNumber + ' уже кроссирован.')
+                    : ('Порт ' + portNumber + ' занят (кроссировка или приход OLT).'),
+                'Порт недоступен'
+            );
+        }
         return;
     }
     if (typeof clearAllSchemeSplitterPicks === 'function') clearAllSchemeSplitterPicks();
@@ -387,9 +451,24 @@ function getCrossPortPatchTargetCrosses(sourceCross) {
 
 function showCrossPortPatchDialog(sourceCross, sourcePort) {
     if (!sourceCross || sourcePort == null) return;
-    var targets = getCrossPortPatchTargetCrosses(sourceCross);
-    if (!targets.length) {
-        if (typeof showWarning === 'function') showWarning('В этой группе нет других кроссов для кроссировки.', 'Нет кроссов');
+    var targets = getCrossPortPatchTargetCrosses(sourceCross).slice();
+    /* GPON: перемычка порт↔порт на ЭТОМ кроссе (ODF) — первый пункт */
+    targets.unshift(sourceCross);
+    var intraOnly = typeof isCrossPortLinkedToOlt === 'function' &&
+        isCrossPortLinkedToOlt(sourceCross, sourcePort);
+    if (intraOnly) {
+        targets = [sourceCross];
+    }
+    var intraPorts = getConnectableIntraCrossPorts(sourceCross, sourcePort);
+    if (!targets.length || (intraOnly && !intraPorts.length)) {
+        if (typeof showWarning === 'function') {
+            showWarning(
+                intraOnly
+                    ? 'Нет свободного порта на этом кроссе для перемычки с PON. Назначьте trunk-жилу на другой порт панели.'
+                    : 'Нет портов для кроссировки (ни на этом кроссе, ни на соседних).',
+                'Кроссировка'
+            );
+        }
         return;
     }
     nodeSelectionModalData = {
@@ -397,19 +476,27 @@ function showCrossPortPatchDialog(sourceCross, sourcePort) {
         sourceCross: sourceCross,
         sourcePort: parseInt(sourcePort, 10),
         crosses: targets,
-        phase: 'crossList'
+        phase: 'crossList',
+        intraPreferred: true
     };
     var modal = document.getElementById('nodeSelectionModal');
     var fiberInfo = document.getElementById('nodeSelectionFiberInfo');
     var searchInput = document.getElementById('nodeSearchInput');
     var sourceName = sourceCross.properties.get('name') || 'Кросс';
-    setCrossPortPatchModalChrome('Кроссировка портов кроссов', 'Выберите целевой кросс', 'Введите имя кросса...');
+    setCrossPortPatchModalChrome(
+        intraOnly ? 'Перемычка портов (GPON ODF)' : 'Кроссировка / перемычка портов',
+        intraOnly ? 'Выберите порт на этой панели' : 'Выберите кросс или этот же для перемычки',
+        'Введите имя кросса...'
+    );
     if (fiberInfo) {
-        fiberInfo.textContent = 'Кросс «' + sourceName + '», порт ' + sourcePort + ': выберите кросс и свободный порт назначения.';
+        fiberInfo.textContent = intraOnly
+            ? ('PON-порт ' + sourcePort + ' кросса «' + sourceName + '»: выберите порт с trunk-кабелем на этой же панели.')
+            : ('Кросс «' + sourceName + '», порт ' + sourcePort +
+                ': перемычка на другой порт ЭТОГО кросса или кроссировка с другим кроссом.');
     }
     if (searchInput) searchInput.value = '';
     var searchGroup = searchInput && searchInput.closest('.form-group');
-    if (searchGroup) searchGroup.style.display = targets.length > 1 ? '' : 'none';
+    if (searchGroup) searchGroup.style.display = (!intraOnly && targets.length > 1) ? '' : 'none';
     renderCrossPortPatchCrossList(targets, '');
     if (modal) modal.style.display = 'block';
     if (targets.length === 1) {
@@ -448,9 +535,13 @@ function renderCrossPortPatchCrossList(crosses, searchQuery) {
         return;
     }
     var html = '';
+    var sourceUid = nodeSelectionModalData && nodeSelectionModalData.sourceCross
+        ? getObjectUniqueId(nodeSelectionModalData.sourceCross)
+        : null;
     filtered.forEach(function(cross) {
         var crossUid = cross.properties.get('uniqueId') || '';
         var name = cross.properties.get('name') || 'Кросс';
+        var isSelf = sourceUid && String(crossUid) === String(sourceUid);
         var coords = cross.geometry && cross.geometry.getCoordinates ? cross.geometry.getCoordinates() : null;
         var coordsStr = coords ? (coords[0].toFixed(6) + ', ' + coords[1].toFixed(6)) : '';
         var displayName = escapeHtml(name);
@@ -458,10 +549,15 @@ function renderCrossPortPatchCrossList(crosses, searchQuery) {
             var regex = new RegExp('(' + escapeRegExpForSearch(query) + ')', 'gi');
             displayName = name.replace(regex, '<mark>$1</mark>');
         }
+        if (isSelf) displayName += ' <span class="node-list-item-badge">перемычка портов</span>';
         html += '<div class="node-list-item" data-cross-uid="' + escapeHtml(crossUid) + '" onclick="selectCrossPortPatchTargetByUid(\'' + escapeHtml(crossUid) + '\')">';
         html += '<div class="node-list-item-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"></rect><line x1="9" y1="3" x2="9" y2="21"></line><line x1="15" y1="3" x2="15" y2="21"></line></svg></div>';
         html += '<div class="node-list-item-info"><div class="node-list-item-name">' + displayName + '</div>';
-        if (coordsStr) html += '<div class="node-list-item-coords">' + coordsStr + '</div>';
+        if (isSelf) {
+            html += '<div class="node-list-item-coords">GPON ODF: порт PON ↔ порт с trunk-кабелем</div>';
+        } else if (coordsStr) {
+            html += '<div class="node-list-item-coords">' + coordsStr + '</div>';
+        }
         html += '</div></div>';
     });
     nodeListContainer.innerHTML = html;
@@ -614,9 +710,14 @@ function buildCrossPortPatchRowHtml(hostObj, portNum, isEditMode) {
     var statusClass = 'cross-port-patch-status--free';
     if (patched && patch) {
         var mate = typeof resolveCrossPortPatchHost === 'function' ? resolveCrossPortPatchHost(patch.crossId) : null;
+        var mateUid = mate ? getObjectUniqueId(mate) : null;
+        var selfUid = getObjectUniqueId(hostObj);
+        var intraPatch = !!(patch.intra || (mateUid && selfUid && String(mateUid) === String(selfUid)));
         var mateName = mate ? (mate.properties.get('name') || 'Кросс') : 'Кросс';
-        patchText = '→ «' + escapeHtml(mateName) + '» п.' + patch.port;
-        statusText = 'кроссировка';
+        patchText = intraPatch
+            ? ('⇄ порт ' + patch.port + ' (перемычка)')
+            : ('→ «' + escapeHtml(mateName) + '» п.' + patch.port);
+        statusText = intraPatch ? 'перемычка ODF' : 'кроссировка';
         statusClass = 'cross-port-patch-status--patched';
     } else if (typeof isCrossPortLinkedToOlt === 'function' && isCrossPortLinkedToOlt(hostObj, portNum)) {
         statusText = 'PON OLT';
@@ -633,10 +734,19 @@ function buildCrossPortPatchRowHtml(hostObj, portNum, isEditMode) {
     if (isEditMode) {
         if (patched) {
             actionHtml = '<button type="button" class="btn-secondary btn-disconnect-cross-patch" data-cross-port="' + portNum + '" title="Отключить кроссировку">Отключить</button>';
-        } else if (typeof isCrossPortAvailableForPatch === 'function' && isCrossPortAvailableForPatch(hostObj, portNum)) {
-            actionHtml = '<button type="button" class="btn-primary btn-cross-port-patch" data-cross-port="' + portNum + '" title="Соединить с портом другого кросса">Соединить</button>';
         } else {
-            actionHtml = '<span class="cross-port-patch-muted">недоступен</span>';
+            var oltHere = typeof isCrossPortLinkedToOlt === 'function' && isCrossPortLinkedToOlt(hostObj, portNum);
+            var canPatch = typeof isCrossPortAvailableForPatch === 'function' &&
+                isCrossPortAvailableForPatch(hostObj, portNum, { allowOltSide: !!oltHere, intraCross: !!oltHere });
+            if (canPatch) {
+                actionHtml = '<button type="button" class="btn-primary btn-cross-port-patch" data-cross-port="' + portNum + '" title="' +
+                    (oltHere
+                        ? 'Перемычка на другой порт этой панели (GPON ODF)'
+                        : 'Перемычка на этом кроссе или кроссировка с другим') +
+                    '">Соединить</button>';
+            } else {
+                actionHtml = '<span class="cross-port-patch-muted">недоступен</span>';
+            }
         }
         actionTd = '<td class="cross-port-patch-td-action">' + actionHtml + '</td>';
     }
@@ -656,8 +766,8 @@ function buildCrossPortPatchTableHtml(hostObj, crossPorts, isEditMode) {
         rows += buildCrossPortPatchRowHtml(hostObj, p, isEditMode);
     }
     var hint = isEditMode
-        ? 'Соедините порт этого кросса с портом другого кросса. Трассировка волокна пройдёт через кроссировку.'
-        : 'Логические соединения портов панели с другими кроссами.';
+        ? 'GPON: перемычка порт↔порт на ЭТОМ кроссе (PON → trunk) или кроссировка с другим кроссом. Трассировка идёт через соединение.'
+        : 'Перемычки портов панели и кроссировки с другими кроссами.';
     return '<div class="cross-port-patch-section">' +
         '<h4 class="fiber-ws-panel-title fiber-ws-panel-title--table">Кроссировка портов</h4>' +
         '<p class="cross-port-patch-hint">' + hint + '</p>' +

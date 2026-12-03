@@ -1571,6 +1571,14 @@ function setHostFiberAssignment(hostObj, propName, cableId, fiberNumber, value) 
     if (value == null) delete map[key];
     else map[key] = value;
     hostObj.properties.set(propName, map);
+    if (propName === 'oltConnections') {
+        if (typeof notifyOltFiberAssignmentChanged === 'function') {
+            notifyOltFiberAssignmentChanged(hostObj);
+        } else {
+            if (typeof invalidateOltFiberAssignIndex === 'function') invalidateOltFiberAssignIndex();
+            if (typeof clearFiberHostLookupCaches === 'function') clearFiberHostLookupCaches(hostObj);
+        }
+    }
 }
 
 function applyEmbeddedSplitterInputFiber(rec, cableId, fiberNumber) {

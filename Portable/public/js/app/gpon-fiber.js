@@ -172,6 +172,18 @@ function invalidateOltFiberAssignIndex() {
 }
 window.invalidateOltFiberAssignIndex = invalidateOltFiberAssignIndex;
 
+/** Сброс кэшей после connect/disconnect OLT, чтобы жилы не «залипали» на старом назначении. */
+function notifyOltFiberAssignmentChanged(hostObjs) {
+    invalidateOltFiberAssignIndex();
+    var list = Array.isArray(hostObjs) ? hostObjs : (hostObjs ? [hostObjs] : []);
+    for (var i = 0; i < list.length; i++) {
+        if (list[i] && typeof clearFiberHostLookupCaches === 'function') {
+            clearFiberHostLookupCaches(list[i]);
+        }
+    }
+}
+window.notifyOltFiberAssignmentChanged = notifyOltFiberAssignmentChanged;
+
 function getOltObjectsScanList() {
     if (typeof MapPerf !== 'undefined' && MapPerf.getObjectsByType) {
         var typed = MapPerf.getObjectsByType('olt');
@@ -202,10 +214,17 @@ function getOltFiberAssignIndex() {
             if (!Object.prototype.hasOwnProperty.call(pa, pk)) continue;
             var a = pa[pk];
             if (!a || a.cableId == null || a.fiberNumber == null) continue;
+            var portNumIdx = parseInt(pk, 10);
+            // Логическая связь OLT↔кросс: в индекс только пока жила реально на порту кросса
+            if (a.crossId != null && a.crossPort != null &&
+                typeof isOltPortCrossConnected === 'function' &&
+                !isOltPortCrossConnected(obj, portNumIdx)) {
+                continue;
+            }
             idx.set(fiberConnKey(a.cableId, a.fiberNumber), {
                 oltId: uid,
                 oltName: name,
-                portNumber: parseInt(pk, 10),
+                portNumber: portNumIdx,
                 incoming: false
             });
         }
@@ -214,9 +233,38 @@ function getOltFiberAssignIndex() {
     return idx;
 }
 
+function isOltIndexHitStillValid(hit) {
+    if (!hit || !hit.oltId) return false;
+    if (hit.incoming) return true;
+    if (hit.portNumber == null) return true;
+    var olt = typeof findOltObjectByUid === 'function'
+        ? findOltObjectByUid(hit.oltId)
+        : (objects || []).find(function(o) {
+            return o.properties && o.properties.get('type') === 'olt' &&
+                getObjectUniqueId(o) === hit.oltId;
+        });
+    if (!olt) return false;
+    var ass = (olt.properties.get('portAssignments') || {})[String(hit.portNumber)];
+    if (!ass) return false;
+    if (ass.crossId != null && ass.crossPort != null) {
+        return typeof isOltPortCrossConnected === 'function'
+            ? isOltPortCrossConnected(olt, hit.portNumber)
+            : true;
+    }
+    return !!(ass.cableId != null && ass.fiberNumber != null &&
+        isFiberExistingOnCable(ass.cableId, ass.fiberNumber));
+}
+
 function lookupOltAssignmentByFiberKey(key) {
     if (!key) return null;
-    return getOltFiberAssignIndex().get(key) || null;
+    var hit = getOltFiberAssignIndex().get(key) || null;
+    if (!hit) return null;
+    if (!isOltIndexHitStillValid(hit)) {
+        // Устаревшая запись — сбросить индекс и не отдавать «зомби»-принадлежность к OLT
+        invalidateOltFiberAssignIndex();
+        return null;
+    }
+    return hit;
 }
 
 function resolveCableForFiberWalk(cableId) {
@@ -284,6 +332,18 @@ function getHostAssignment(hostObj, propName, cableId, fiberNumber) {
         var g = group[i];
         var gk = fiberConnKey(g.cableId, g.fiberNumber);
         if (gk !== key && map[gk]) return map[gk];
+    }
+    /* GPON ODF: вход сплиттера часто на mate-жиле того же порта, не в сварке */
+    if (propName === 'splitterConnections' &&
+        typeof getCrossPortMateFibers === 'function' &&
+        isCrossLikeHostType(hostObj.properties.get('type'))) {
+        var mates = getCrossPortMateFibers(hostObj, cableId, fiberNumber) || [];
+        for (var mi = 0; mi < mates.length; mi++) {
+            var m = mates[mi];
+            if (!m) continue;
+            var mk = fiberConnKey(m.cableId, m.fiberNumber);
+            if (mk !== key && map[mk]) return map[mk];
+        }
     }
     return null;
 }
@@ -1194,11 +1254,34 @@ function isFiberReachableToOlt(hostObj, cableId, fiberNumber) {
     return isFiberConnectedToOltNetworkWalk(hostObj, cableId, fiberNumber);
 }
 
+/**
+ * Логическая (не только физический кабель к OLT) достижимость.
+ * Нужна для очистки ONU/сплиттера после снятия PON: иначе «фантомы» живут,
+ * пока кабель просто упирается в OLT без portAssignments.
+ */
+function isOltAssignmentLogical(ass) {
+    return !!(ass && !ass.physicalCableOnly);
+}
+
+function isFiberLogicallyReachableToOlt(hostObj, cableId, fiberNumber) {
+    if (!hostObj) {
+        hostObj = findFiberHostForReachability(cableId, fiberNumber);
+    }
+    if (isFiberOnOltGlobally(cableId, fiberNumber)) return true;
+    if (hostObj) {
+        var local = getFiberOltRealAssignment(hostObj, cableId, fiberNumber);
+        if (isOltAssignmentLogical(local)) return true;
+    }
+    return isFiberConnectedToOltNetworkWalk(hostObj, cableId, fiberNumber, { logicalOnly: true });
+}
+
 function isFiberOnOltGlobally(cableId, fiberNumber) {
     return !!lookupOltAssignmentByFiberKey(fiberConnKey(cableId, fiberNumber));
 }
 
-function isFiberConnectedToOltNetworkWalk(startHost, startCableId, startFiberNumber) {
+function isFiberConnectedToOltNetworkWalk(startHost, startCableId, startFiberNumber, opts) {
+    opts = opts || {};
+    var logicalOnly = !!opts.logicalOnly;
     var maxVisits = 160;
     var queue = [{ host: startHost || null, cableId: startCableId, fiberNumber: startFiberNumber }];
     var visited = new Set();
@@ -1209,7 +1292,8 @@ function isFiberConnectedToOltNetworkWalk(startHost, startCableId, startFiberNum
         visited.add(stateKey);
         if (isFiberOnOltGlobally(cur.cableId, cur.fiberNumber)) return true;
         if (cur.host) {
-            if (getFiberOltRealAssignment(cur.host, cur.cableId, cur.fiberNumber, false, true)) return true;
+            var localAss = getFiberOltRealAssignment(cur.host, cur.cableId, cur.fiberNumber, false, true);
+            if (logicalOnly ? isOltAssignmentLogical(localAss) : !!localAss) return true;
             expandFiberOltWalkFromHost(queue, visited, cur.host, cur.cableId, cur.fiberNumber);
         }
         var cable = typeof findCableByUniqueId === 'function'
@@ -1220,7 +1304,7 @@ function isFiberConnectedToOltNetworkWalk(startHost, startCableId, startFiberNum
         if (!cable) continue;
         var fromObj = cable.properties.get('from');
         var toObj = cable.properties.get('to');
-        if (cableEndpointRepresentsOlt(fromObj) || cableEndpointRepresentsOlt(toObj)) return true;
+        if (!logicalOnly && (cableEndpointRepresentsOlt(fromObj) || cableEndpointRepresentsOlt(toObj))) return true;
         var endpoints = [];
         if (fromObj) endpoints.push(fromObj);
         if (toObj) endpoints.push(toObj);
@@ -1319,6 +1403,70 @@ function collectGponImpactFromOlt(oltObj) {
                     var p = parseFiberConnectionKey(key);
                     if (!p) return;
                     var grp = getSplicedFiberGroup(slot, p.cableId, p.fiberNumber);
+                    for (var gi = 0; gi < grp.length; gi++) {
+                        if (fiberKeySet.has(fiberConnKey(grp[gi].cableId, grp[gi].fiberNumber))) {
+                            hasDownstreamGpon = true;
+                            return;
+                        }
+                    }
+                });
+            });
+        });
+    }
+    return {
+        fiberKeys: fiberKeyArr,
+        cableIds: Array.from(cableIds),
+        hasGpon: fiberKeyArr.length > 0 || hasDownstreamGpon
+    };
+}
+
+/** Impact по одной жиле (и сваркам на хостах) — для очистки downstream после снятия PON. */
+function collectGponImpactFromFiber(cableId, fiberNumber) {
+    var fiberKeys = new Set();
+    var cableIds = new Set();
+    if (cableId == null || fiberNumber == null || !objects) {
+        return { fiberKeys: [], cableIds: [], hasGpon: false };
+    }
+    fiberKeys.add(fiberConnKey(cableId, fiberNumber));
+    cableIds.add(cableId);
+    var expandHosts = objects.filter(function(o) {
+        return o.properties && isFiberHostType(o.properties.get('type'));
+    });
+    var queue = Array.from(fiberKeys);
+    var seen = new Set(queue);
+    while (queue.length) {
+        var k = queue.shift();
+        var p = parseFiberConnectionKey(k);
+        if (!p) continue;
+        cableIds.add(p.cableId);
+        expandHosts.forEach(function(host) {
+            getSplicedFiberGroup(host, p.cableId, p.fiberNumber).forEach(function(g) {
+                var gk = fiberConnKey(g.cableId, g.fiberNumber);
+                if (seen.has(gk)) return;
+                seen.add(gk);
+                fiberKeys.add(gk);
+                cableIds.add(g.cableId);
+                queue.push(gk);
+            });
+        });
+    }
+    var fiberKeyArr = Array.from(fiberKeys);
+    var fiberKeySet = new Set(fiberKeyArr);
+    var hasDownstreamGpon = false;
+    if (fiberKeyArr.length) {
+        objects.forEach(function(slot) {
+            if (!slot.properties || hasDownstreamGpon) return;
+            if (!isFiberHostType(slot.properties.get('type'))) return;
+            ['splitterConnections', 'onuConnections'].forEach(function(prop) {
+                var map = slot.properties.get(prop) || {};
+                Object.keys(map).forEach(function(key) {
+                    if (fiberKeySet.has(key)) {
+                        hasDownstreamGpon = true;
+                        return;
+                    }
+                    var parsed = parseFiberConnectionKey(key);
+                    if (!parsed) return;
+                    var grp = getSplicedFiberGroup(slot, parsed.cableId, parsed.fiberNumber);
                     for (var gi = 0; gi < grp.length; gi++) {
                         if (fiberKeySet.has(fiberConnKey(grp[gi].cableId, grp[gi].fiberNumber))) {
                             hasDownstreamGpon = true;
@@ -1445,7 +1593,7 @@ function forcePurgeGponAfterHostRemoval(impact, opts) {
             var parsed = parseFiberConnectionKey(key);
             if (!parsed) return;
             if (!fiberTouchesGponImpact(slot, parsed.cableId, parsed.fiberNumber, impact) &&
-                isFiberReachableToOlt(slot, parsed.cableId, parsed.fiberNumber)) return;
+                isFiberLogicallyReachableToOlt(slot, parsed.cableId, parsed.fiberNumber)) return;
             var entry = onuConn[key];
             removeOnuConnectionLine(slot, parsed.cableId, parsed.fiberNumber);
             delete onuConn[key];
@@ -1458,7 +1606,7 @@ function forcePurgeGponAfterHostRemoval(impact, opts) {
             var parsed = parseFiberConnectionKey(key);
             if (!parsed) return;
             if (!fiberTouchesGponImpact(slot, parsed.cableId, parsed.fiberNumber, impact) &&
-                isFiberReachableToOlt(slot, parsed.cableId, parsed.fiberNumber)) return;
+                isFiberLogicallyReachableToOlt(slot, parsed.cableId, parsed.fiberNumber)) return;
             var entry = splitterConn[key];
             removeSplitterConnectionLine(slot, parsed.cableId, parsed.fiberNumber);
             delete splitterConn[key];
@@ -1474,8 +1622,9 @@ function forcePurgeGponAfterHostRemoval(impact, opts) {
         if (!slot.properties || slot.properties.get('type') !== 'splitter') return;
         var root = getSplitterRootInputFiber(slot);
         if (!root || !root.cableId) return;
-        if (!fiberTouchesGponImpact(findFiberHostForReachability(root.cableId, root.fiberNumber), root.cableId, root.fiberNumber, impact) &&
-            isFiberReachableToOlt(findFiberHostForReachability(root.cableId, root.fiberNumber), root.cableId, root.fiberNumber)) return;
+        var rootHost = findFiberHostForReachability(root.cableId, root.fiberNumber);
+        if (!fiberTouchesGponImpact(rootHost, root.cableId, root.fiberNumber, impact) &&
+            isFiberLogicallyReachableToOlt(rootHost, root.cableId, root.fiberNumber)) return;
         purgeSplitterGponTree(slot);
     });
     cleanupGponAssignmentsWithoutOlt(opts);
@@ -1497,8 +1646,8 @@ function closeInfoModalForDeletedHost(deletedUid) {
 }
 
 function cleanupGponAssignmentsWithoutOlt(opts) {
-    if (!objects) return;
-    if (!mapHasOltObjects()) return;
+    if (!objects) return { onu: 0, splitterInputs: 0, splitterOutputs: 0 };
+    if (!mapHasOltObjects()) return { onu: 0, splitterInputs: 0, splitterOutputs: 0 };
     syncAllSplitterInputsFromHosts();
     var removed = { onu: 0, splitterInputs: 0, splitterOutputs: 0 };
     objects.forEach(function(slot) {
@@ -1507,25 +1656,50 @@ function cleanupGponAssignmentsWithoutOlt(opts) {
         if (isFiberHostType(t)) {
             var onuConn = slot.properties.get('onuConnections') || {};
             var onuChanged = false;
-            Object.keys(onuConn).forEach(function(key) {
+            Object.keys(onuConn).slice().forEach(function(key) {
                 var parsed = parseFiberConnectionKey(key);
                 if (!parsed) return;
-                if (!isFiberReachableToOlt(slot, parsed.cableId, parsed.fiberNumber)) {
-                    var entry = onuConn[key];
-                    removeOnuConnectionLine(slot, parsed.cableId, parsed.fiberNumber);
-                    delete onuConn[key];
-                    onuChanged = true;
-                    removed.onu++;
-                    if (entry && entry.onuId) {
-                        var onuObj = getMapObjectByUid(entry.onuId, 'onu');
-                        if (onuObj && onuObj.properties) onuObj.properties.set('incomingFiber', null);
-                    }
+                if (isFiberLogicallyReachableToOlt(slot, parsed.cableId, parsed.fiberNumber)) return;
+                var entry = onuConn[key];
+                removeOnuConnectionLine(slot, parsed.cableId, parsed.fiberNumber);
+                delete onuConn[key];
+                onuChanged = true;
+                removed.onu++;
+                if (entry && entry.onuId) {
+                    var onuObj = getMapObjectByUid(entry.onuId, 'onu');
+                    if (onuObj && onuObj.properties) onuObj.properties.set('incomingFiber', null);
                 }
             });
             if (onuChanged) slot.properties.set('onuConnections', onuConn);
+
+            var splitterConn = slot.properties.get('splitterConnections') || {};
+            var splitterChanged = false;
+            Object.keys(splitterConn).slice().forEach(function(key) {
+                var parsedSp = parseFiberConnectionKey(key);
+                if (!parsedSp) return;
+                if (isFiberLogicallyReachableToOlt(slot, parsedSp.cableId, parsedSp.fiberNumber)) return;
+                var spEntry = splitterConn[key];
+                removeSplitterConnectionLine(slot, parsedSp.cableId, parsedSp.fiberNumber);
+                delete splitterConn[key];
+                splitterChanged = true;
+                removed.splitterInputs++;
+                if (spEntry && spEntry.splitterId) {
+                    var spObj = resolveSplitterObject(spEntry.splitterId);
+                    if (spObj) purgeSplitterGponTree(spObj);
+                }
+            });
+            if (splitterChanged) slot.properties.set('splitterConnections', splitterConn);
         }
         if (t === 'splitter') {
             syncSplitterInputFromHost(slot);
+            var root = getSplitterRootInputFiber(slot);
+            if (root && root.cableId) {
+                var rootHost = findFiberHostForReachability(root.cableId, root.fiberNumber);
+                if (!isFiberLogicallyReachableToOlt(rootHost, root.cableId, root.fiberNumber)) {
+                    purgeSplitterGponTree(slot);
+                    removed.splitterOutputs++;
+                }
+            }
         }
     });
     if (removed.onu || removed.splitterInputs || removed.splitterOutputs) {
@@ -1536,6 +1710,17 @@ function cleanupGponAssignmentsWithoutOlt(opts) {
             updateSplitterConnectionLines();
         }
     }
+    return removed;
+}
+
+/** После снятия связи с OLT — снести ONU/сплиттер на затронутых жилах. */
+function purgeGponDownstreamAfterOltDisconnect(cableId, fiberNumber, opts) {
+    if (cableId == null || fiberNumber == null) {
+        cleanupGponAssignmentsWithoutOlt(opts);
+        return;
+    }
+    var impact = collectGponImpactFromFiber(cableId, fiberNumber);
+    forcePurgeGponAfterHostRemoval(impact, opts || { deferLineRefresh: false });
 }
 
 function isCableFiberBeyondMax(cableId, fiberNumber, targetCableId, maxFiber) {
@@ -1926,7 +2111,26 @@ function isOltPortCrossConnected(oltObj, portNumber) {
     var ass = (oltObj.properties.get('portAssignments') || {})[String(portNumber)];
     if (!ass || ass.cableId == null || ass.fiberNumber == null) return false;
     if (ass.crossId == null || ass.crossPort == null) return false;
-    return isFiberExistingOnCable(ass.cableId, ass.fiberNumber);
+    if (!isFiberExistingOnCable(ass.cableId, ass.fiberNumber)) return false;
+    var cross = typeof getOltPortCrossHost === 'function'
+        ? getOltPortCrossHost(oltObj, portNumber)
+        : null;
+    if (!cross) {
+        cross = objects.find(function(o) {
+            return o.properties && isCrossLikeHostType(o.properties.get('type')) &&
+                String(getObjectUniqueId(o)) === String(ass.crossId);
+        }) || null;
+    }
+    if (!cross) return false;
+    var fiberKey = fiberConnKey(ass.cableId, ass.fiberNumber);
+    var portKeys = typeof getCrossPortFiberKeys === 'function'
+        ? getCrossPortFiberKeys(cross, ass.crossPort)
+        : [];
+    var fiberPortsMap = cross.properties.get('fiberPorts') || {};
+    if (portKeys.indexOf(fiberKey) < 0 && String(fiberPortsMap[fiberKey]) !== String(ass.crossPort)) {
+        return false;
+    }
+    return true;
 }
 
 function getOltPortCrossHost(oltObj, portNumber) {
@@ -2407,18 +2611,30 @@ function connectOltPortToCrossPort(oltObj, portNumber, crossObj, crossPortNum) {
         showError('Это волокно уже подключено к другому PON-порту OLT.', 'Волокно занято');
         return false;
     }
+    // SFP/PON: в порт кросса — ровно одна жила
+    var crossPort = parseInt(crossPortNum, 10);
+    var mateKey = fiberConnKey(mate.cableId, mate.fiberNumber);
+    var fiberPorts = Object.assign({}, crossObj.properties.get('fiberPorts') || {});
+    var keysOnPort = getCrossPortFiberKeys(crossObj, crossPort);
+    for (var ki = 0; ki < keysOnPort.length; ki++) {
+        if (keysOnPort[ki] !== mateKey) delete fiberPorts[keysOnPort[ki]];
+    }
+    fiberPorts[mateKey] = crossPort;
+    crossObj.properties.set('fiberPorts', fiberPorts);
+
     var portAssignments = Object.assign({}, oltObj.properties.get('portAssignments') || {});
     portAssignments[String(portNumber)] = {
         cableId: mate.cableId,
         fiberNumber: mate.fiberNumber,
         crossId: getObjectUniqueId(crossObj),
-        crossPort: parseInt(crossPortNum, 10)
+        crossPort: crossPort
     };
     oltObj.properties.set('portAssignments', portAssignments);
     setHostFiberAssignment(crossObj, 'oltConnections', mate.cableId, mate.fiberNumber, {
         oltId: oltId,
         portNumber: portNumber
     });
+    notifyOltFiberAssignmentChanged(crossObj);
     saveLinkedMapObjects([oltObj, crossObj]);
     if (typeof createOltConnectionLine === 'function') {
         createOltConnectionLine(crossObj, oltObj, mate.cableId, mate.fiberNumber, []);
@@ -2468,6 +2684,7 @@ function bindOltFeederCableToCrossPort(oltObj, portNumber, crossObj, crossPortNu
         oltId: oltId,
         portNumber: portNum
     });
+    notifyOltFiberAssignmentChanged(crossObj);
     if (!opts.skipSave) {
         saveLinkedMapObjects([oltObj, crossObj]);
         if (typeof createOltConnectionLine === 'function') {
@@ -2555,6 +2772,106 @@ function canDeleteOltFeederCableOnDisconnect(oltObj, hostObj, cableId) {
     return true;
 }
 
+function clearOltPonHostConnections(oltObj, portNumber, cableId, fiberNumber) {
+    if (!oltObj) return [];
+    var oltUid = getObjectUniqueId(oltObj);
+    var portNum = parseInt(portNumber, 10);
+    var staleKey = (cableId != null && fiberNumber != null) ? fiberConnKey(cableId, fiberNumber) : null;
+    var touched = [];
+    objects.forEach(function(slot) {
+        if (!slot || !slot.properties || !isFiberHostType(slot.properties.get('type'))) return;
+        var oltConn = Object.assign({}, slot.properties.get('oltConnections') || {});
+        var changed = false;
+        Object.keys(oltConn).forEach(function(key) {
+            var conn = oltConn[key];
+            if (!conn || conn.oltId !== oltUid || conn.incoming) return;
+            var samePort = !isNaN(portNum) && conn.portNumber === portNum;
+            var sameFiber = staleKey && key === staleKey;
+            if (!samePort && !sameFiber) return;
+            delete oltConn[key];
+            changed = true;
+            if (typeof removeOltConnectionLine === 'function') {
+                var parsed = parseFiberConnectionKey(key);
+                if (parsed) removeOltConnectionLine(slot, parsed.cableId, parsed.fiberNumber);
+            }
+        });
+        if (changed) {
+            slot.properties.set('oltConnections', oltConn);
+            touched.push(slot);
+        }
+    });
+    notifyOltFiberAssignmentChanged(touched);
+    return touched;
+}
+
+/**
+ * Жила снята с порта кросса / связь разорвана — убрать принадлежность к OLT.
+ * Саму жилу на кабеле не трогаем; только oltConnections + portAssignments.
+ */
+function clearOltLinkForCrossFiber(crossObj, cableId, fiberNumber, opts) {
+    opts = opts || {};
+    if (!crossObj || !cableId || fiberNumber == null) return false;
+    var key = fiberConnKey(cableId, fiberNumber);
+    var crossId = getObjectUniqueId(crossObj);
+    var changed = false;
+    var hostsTouched = [crossObj];
+    var oltsTouched = [];
+
+    var direct = getHostFiberMapEntry(crossObj, 'oltConnections', cableId, fiberNumber);
+    if (direct && !direct.incoming) {
+        setHostFiberAssignment(crossObj, 'oltConnections', cableId, fiberNumber, null);
+        if (typeof removeOltConnectionLine === 'function') {
+            removeOltConnectionLine(crossObj, cableId, fiberNumber);
+        }
+        changed = true;
+        if (direct.oltId && direct.portNumber != null) {
+            var oltByConn = findOltObjectByUid(direct.oltId);
+            if (oltByConn) {
+                var paConn = Object.assign({}, oltByConn.properties.get('portAssignments') || {});
+                var aConn = paConn[String(direct.portNumber)];
+                if (aConn && fiberConnKey(aConn.cableId, aConn.fiberNumber) === key) {
+                    delete paConn[String(direct.portNumber)];
+                    oltByConn.properties.set('portAssignments', paConn);
+                    oltsTouched.push(oltByConn);
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    objects.forEach(function(olt) {
+        if (!olt.properties || olt.properties.get('type') !== 'olt') return;
+        var pa = Object.assign({}, olt.properties.get('portAssignments') || {});
+        var paChanged = false;
+        Object.keys(pa).forEach(function(pk) {
+            var a = pa[pk];
+            if (!a || a.cableId == null || a.fiberNumber == null) return;
+            if (fiberConnKey(a.cableId, a.fiberNumber) !== key) return;
+            if (a.crossId != null && crossId && String(a.crossId) !== String(crossId)) return;
+            delete pa[pk];
+            paChanged = true;
+        });
+        if (paChanged) {
+            olt.properties.set('portAssignments', pa);
+            if (oltsTouched.indexOf(olt) < 0) oltsTouched.push(olt);
+            changed = true;
+        }
+    });
+
+    if (changed) {
+        notifyOltFiberAssignmentChanged(hostsTouched);
+        if (opts.save !== false) {
+            saveLinkedMapObjects(oltsTouched.concat(hostsTouched));
+            if (typeof scheduleConnectionLinesUpdate === 'function') scheduleConnectionLinesUpdate();
+        }
+        if (opts.purgeDownstream !== false) {
+            purgeGponDownstreamAfterOltDisconnect(cableId, fiberNumber);
+        }
+    }
+    return changed;
+}
+window.clearOltLinkForCrossFiber = clearOltLinkForCrossFiber;
+
 function disconnectOltPonPort(oltObj, portNumber, opts) {
     opts = opts || {};
     if (!oltObj || portNumber == null) return false;
@@ -2568,6 +2885,7 @@ function disconnectOltPonPort(oltObj, portNumber, opts) {
         var portAssignmentsOnu = Object.assign({}, oltObj.properties.get('portAssignments') || {});
         delete portAssignmentsOnu[String(portNumber)];
         oltObj.properties.set('portAssignments', portAssignmentsOnu);
+        notifyOltFiberAssignmentChanged();
         var toSaveOnu = [oltObj];
         if (onuObj) toSaveOnu.push(onuObj);
         saveLinkedMapObjects(toSaveOnu);
@@ -2585,6 +2903,7 @@ function disconnectOltPonPort(oltObj, portNumber, opts) {
         var portAssignmentsMc = Object.assign({}, oltObj.properties.get('portAssignments') || {});
         delete portAssignmentsMc[String(portNumber)];
         oltObj.properties.set('portAssignments', portAssignmentsMc);
+        notifyOltFiberAssignmentChanged();
         var toSaveMc = [oltObj];
         if (mcObj) toSaveMc.push(mcObj);
         saveLinkedMapObjects(toSaveMc);
@@ -2597,6 +2916,7 @@ function disconnectOltPonPort(oltObj, portNumber, opts) {
     if (ass.cableId == null) return false;
     var cableId = ass.cableId;
     var fiberNumber = ass.fiberNumber;
+    var wasLogicalCross = ass.crossId != null && ass.crossPort != null;
     var crossObj = getOltPortCrossHost(oltObj, portNumber);
     if (!crossObj) {
         crossObj = getOltPortFeederHost(oltObj, portNumber);
@@ -2606,28 +2926,30 @@ function disconnectOltPonPort(oltObj, portNumber, opts) {
         if (crossObj && typeof removeOltConnectionLine === 'function') {
             removeOltConnectionLine(crossObj, cableId, fiberNumber);
         }
+        var feederImpact = collectGponImpactFromFiber(cableId, fiberNumber);
         deleteCableByUniqueId(cableId, { skipSync: false, deferMapRefresh: false });
+        notifyOltFiberAssignmentChanged(crossObj);
+        forcePurgeGponAfterHostRemoval(feederImpact);
         if (!opts.silent && typeof showSuccess === 'function') {
             showSuccess('PON-порт ' + portNumber + ' отключён, feeder-кабель удалён.', 'OLT');
         }
         return true;
     }
-    if (crossObj) {
-        setHostFiberAssignment(crossObj, 'oltConnections', cableId, fiberNumber, null);
-        if (typeof removeOltConnectionLine === 'function') {
-            removeOltConnectionLine(crossObj, cableId, fiberNumber);
-        }
-        if (typeof updateFiberPort === 'function' && fiberNumber != null) {
-            updateFiberPort(crossObj, cableId, fiberNumber, null);
-        }
+    var hostsCleared = clearOltPonHostConnections(oltObj, portNumber, cableId, fiberNumber);
+    // Логическая связь OLT↔кросс: жила остаётся на порту панели, пропадает только принадлежность к OLT.
+    // Feeder без удаления кабеля — снимаем назначение с порта панели.
+    if (!wasLogicalCross && crossObj && typeof updateFiberPort === 'function' && fiberNumber != null) {
+        updateFiberPort(crossObj, cableId, fiberNumber, null);
     }
     var portAssignments = Object.assign({}, oltObj.properties.get('portAssignments') || {});
     delete portAssignments[String(portNumber)];
     oltObj.properties.set('portAssignments', portAssignments);
-    var toSave = [oltObj];
-    if (crossObj) toSave.push(crossObj);
+    notifyOltFiberAssignmentChanged(hostsCleared.concat(crossObj ? [crossObj] : []));
+    var toSave = [oltObj].concat(hostsCleared);
+    if (crossObj && toSave.indexOf(crossObj) < 0) toSave.push(crossObj);
     saveLinkedMapObjects(toSave);
     if (typeof scheduleConnectionLinesUpdate === 'function') scheduleConnectionLinesUpdate();
+    purgeGponDownstreamAfterOltDisconnect(cableId, fiberNumber);
     if (!opts.silent && typeof showSuccess === 'function') {
         showSuccess('PON-порт ' + portNumber + ' отключён.', 'OLT');
     }
@@ -3014,9 +3336,12 @@ function syncOltLogicalState(oltObj, opts) {
 
     oltObj.properties.set('portAssignments', portAssignments);
 
-    if (changed && opts.save !== false) {
-        saveLinkedMapObjects([oltObj].concat(hostsToSave));
-        if (typeof scheduleConnectionLinesUpdate === 'function') scheduleConnectionLinesUpdate();
+    if (changed) {
+        notifyOltFiberAssignmentChanged(hostsToSave);
+        if (opts.save !== false) {
+            saveLinkedMapObjects([oltObj].concat(hostsToSave));
+            if (typeof scheduleConnectionLinesUpdate === 'function') scheduleConnectionLinesUpdate();
+        }
     }
     return changed;
 }

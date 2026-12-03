@@ -508,12 +508,105 @@ function connectFiberToOltWithRoute(sleeveObj, cableId, fiberNumber, oltObj, rou
     showObjectInfo(sleeveObj);
 }
 
+/**
+ * Отключить uplink-порт OLT (приход или физический кабель) из карточки OLT.
+ * После этого порт можно удалить.
+ */
+function disconnectOltUplinkPort(oltObj, portIndex, opts) {
+    opts = opts || {};
+    if (!oltObj || !oltObj.properties || oltObj.properties.get('type') !== 'olt') return false;
+    var portIdx = parseInt(portIndex, 10);
+    if (isNaN(portIdx)) return false;
+    var ports = oltObj.properties.get('ports') || [];
+    var port = null;
+    for (var i = 0; i < ports.length; i++) {
+        if (ports[i] && Number(ports[i].portIndex) === portIdx) {
+            port = ports[i];
+            break;
+        }
+    }
+    if (!port) return false;
+    if (!port.connectedCableId && port.connectedFiberNumber == null) return false;
+
+    var cableId = port.connectedCableId;
+    var fiberNumber = port.connectedFiberNumber;
+    var inc = oltObj.properties.get('incomingFiber');
+    var isIncoming = !!(inc && (
+        (inc.uplinkPortIndex != null && Number(inc.uplinkPortIndex) === portIdx) ||
+        (cableId && fiberNumber != null && inc.cableId === cableId && Number(inc.fiberNumber) === Number(fiberNumber))
+    ));
+
+    var hostsTouched = [];
+    if (isIncoming && cableId && fiberNumber != null) {
+        objects.forEach(function(slot) {
+            if (!slot || !slot.properties || !isFiberHostType(slot.properties.get('type'))) return;
+            var conn = getHostFiberMapEntry
+                ? getHostFiberMapEntry(slot, 'oltConnections', cableId, fiberNumber)
+                : ((slot.properties.get('oltConnections') || {})[fiberConnKey(cableId, fiberNumber)]);
+            if (!conn || !conn.incoming) return;
+            if (conn.oltId && conn.oltId !== getObjectUniqueId(oltObj)) return;
+            if (typeof removeOltConnectionLine === 'function') {
+                removeOltConnectionLine(slot, cableId, fiberNumber);
+            }
+            setHostFiberAssignment(slot, 'oltConnections', cableId, fiberNumber, null);
+            hostsTouched.push(slot);
+        });
+        clearOltIncomingUplinkPort(oltObj);
+        oltObj.properties.set('incomingFiber', null);
+    } else {
+        // Физический кабель на uplink (не логический приход с кросса)
+        var cable = cableId && typeof findCableByUniqueId === 'function'
+            ? findCableByUniqueId(cableId)
+            : (cableId ? objects.find(function(c) {
+                return c.properties && c.properties.get('type') === 'cable' &&
+                    c.properties.get('uniqueId') === cableId;
+            }) : null);
+        port.connectedCableId = null;
+        port.connectedFiberNumber = null;
+        if (port.portType === 'sfp-uplink' || port.portType === 'sfp-plus-uplink' || port.portType === 'rj45') {
+            port.status = 'down';
+        }
+        oltObj.properties.set('ports', ports);
+        if (cable && typeof canDeleteOltFeederCableOnDisconnect === 'function') {
+            // одноволоконный feeder uplink — можно удалить кабель
+            var fiberCount = typeof getFiberCount === 'function' ? getFiberCount(cable) : 0;
+            if (fiberCount === 1 && typeof deleteCableByUniqueId === 'function') {
+                deleteCableByUniqueId(cableId, { skipSync: false, deferMapRefresh: false });
+            }
+        } else if (cable && typeof getFiberCount === 'function' && getFiberCount(cable) === 1 &&
+            typeof deleteCableByUniqueId === 'function') {
+            deleteCableByUniqueId(cableId, { skipSync: false, deferMapRefresh: false });
+        }
+    }
+
+    if (typeof window.updateOltPortCounters === 'function') window.updateOltPortCounters(oltObj);
+    if (typeof notifyOltFiberAssignmentChanged === 'function') {
+        notifyOltFiberAssignmentChanged(hostsTouched);
+    }
+    if (opts.skipSave !== true) {
+        saveLinkedMapObjects([oltObj].concat(hostsTouched));
+        if (typeof scheduleConnectionLinesUpdate === 'function') scheduleConnectionLinesUpdate();
+        else if (typeof updateOltConnectionLines === 'function') updateOltConnectionLines();
+    }
+    if (typeof purgeGponDownstreamAfterOltDisconnect === 'function' && cableId != null && fiberNumber != null) {
+        purgeGponDownstreamAfterOltDisconnect(cableId, fiberNumber);
+    } else if (typeof cleanupGponAssignmentsWithoutOlt === 'function') {
+        cleanupGponAssignmentsWithoutOlt();
+    }
+    if (!opts.silent && typeof showSuccess === 'function') {
+        showSuccess(isIncoming ? 'Приход отключён от uplink-порта.' : 'Кабель отключён от uplink-порта.', 'OLT');
+    }
+    return true;
+}
+window.disconnectOltUplinkPort = disconnectOltUplinkPort;
+
 function disconnectFiberFromOlt(sleeveObj, cableId, fiberNumber) {
     var key = fiberConnKey(cableId, fiberNumber);
     var oltConnections = sleeveObj.properties.get('oltConnections') || {};
     var conn = oltConnections[key];
     if (!conn || !conn.oltId) {
         setHostFiberAssignment(sleeveObj, 'oltConnections', cableId, fiberNumber, null);
+        if (typeof notifyOltFiberAssignmentChanged === 'function') notifyOltFiberAssignmentChanged(sleeveObj);
         saveLinkedMapObjects([sleeveObj]);
         updateOltConnectionLines();
         savedFiberConnectionsScrollPos = getFiberSchemeScrollPos();
@@ -525,11 +618,18 @@ function disconnectFiberFromOlt(sleeveObj, cableId, fiberNumber) {
         typeof canDeleteOltFeederCableOnDisconnect === 'function' &&
         canDeleteOltFeederCableOnDisconnect(oltObj, sleeveObj, cableId) &&
         typeof deleteCableByUniqueId === 'function') {
+        var feederImpact = typeof collectGponImpactFromFiber === 'function'
+            ? collectGponImpactFromFiber(cableId, fiberNumber) : null;
         removeOltConnectionLine(sleeveObj, cableId, fiberNumber);
         deleteCableByUniqueId(cableId, { skipSync: false, deferMapRefresh: false });
+        if (typeof notifyOltFiberAssignmentChanged === 'function') notifyOltFiberAssignmentChanged(sleeveObj);
         savedFiberConnectionsScrollPos = getFiberSchemeScrollPos();
         showObjectInfo(sleeveObj);
-        cleanupGponAssignmentsWithoutOlt();
+        if (feederImpact && typeof forcePurgeGponAfterHostRemoval === 'function') {
+            forcePurgeGponAfterHostRemoval(feederImpact);
+        } else if (typeof cleanupGponAssignmentsWithoutOlt === 'function') {
+            cleanupGponAssignmentsWithoutOlt();
+        }
         return;
     }
     if (conn.incoming && oltObj) {
@@ -537,16 +637,25 @@ function disconnectFiberFromOlt(sleeveObj, cableId, fiberNumber) {
         oltObj.properties.set('incomingFiber', null);
         if (typeof window.updateOltPortCounters === 'function') window.updateOltPortCounters(oltObj);
     } else if (oltObj && conn.portNumber != null) {
-        var portAssignments = oltObj.properties.get('portAssignments') || {};
+        var portAssignments = Object.assign({}, oltObj.properties.get('portAssignments') || {});
         delete portAssignments[String(conn.portNumber)];
         oltObj.properties.set('portAssignments', portAssignments);
+        // Дочистить такие же записи на других хостах (если были)
+        if (typeof clearOltPonHostConnections === 'function') {
+            clearOltPonHostConnections(oltObj, conn.portNumber, cableId, fiberNumber);
+        }
     }
     removeOltConnectionLine(sleeveObj, cableId, fiberNumber);
     setHostFiberAssignment(sleeveObj, 'oltConnections', cableId, fiberNumber, null);
+    if (typeof notifyOltFiberAssignmentChanged === 'function') notifyOltFiberAssignmentChanged(sleeveObj);
     saveLinkedMapObjects([sleeveObj, oltObj]);
     savedFiberConnectionsScrollPos = getFiberSchemeScrollPos();
     showObjectInfo(sleeveObj);
-    cleanupGponAssignmentsWithoutOlt();
+    if (typeof purgeGponDownstreamAfterOltDisconnect === 'function') {
+        purgeGponDownstreamAfterOltDisconnect(cableId, fiberNumber);
+    } else if (typeof cleanupGponAssignmentsWithoutOlt === 'function') {
+        cleanupGponAssignmentsWithoutOlt();
+    }
 }
 
 function initOltSelectionModal() {

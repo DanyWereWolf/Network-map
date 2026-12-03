@@ -762,12 +762,19 @@
         var colors = (typeof global.getFiberColors === 'function' && cable) ? (global.getFiberColors(cable) || []) : [];
         if (!colors.length && global.FiberCableConfig &&
             typeof global.FiberCableConfig.buildStandardPalette === 'function') {
+            /* Без кабеля не раздуваем до 24 — только трассовая жила / явный fiberCount */
             var hintCount = (paletteHint && paletteHint.fiberCount) ||
-                Math.max(Number(seg.tracedFiber) || 0, Number(seg.fiberCount) || 0, 24);
+                Math.max(Number(seg.tracedFiber) || 0, Number(seg.fiberCount) || 0, 1);
             colors = global.FiberCableConfig.buildStandardPalette(hintCount) || [];
         }
         var total = (typeof global.getFiberCount === 'function' && cable) ? (Number(global.getFiberCount(cable)) || 0) : 0;
-        if (!total) total = colors.length || Math.max(1, Number(seg.tracedFiber) || 1);
+        if (!total) total = colors.length || Math.max(1, Number(seg.tracedFiber) || Number(seg.fiberCount) || 1);
+        if (seg.tracedFiber != null) total = Math.max(total, Number(seg.tracedFiber) || 1);
+        /* Логический OLT/patch без кабеля: не раздувать колонки — thinSeg потом оставит одну жилу */
+        if (!cable && (seg.thin || Number(seg.fiberCount) === 1) &&
+            !(paletteHint && paletteHint.fiberCount > 1) && seg.tracedFiber != null) {
+            total = Math.max(1, Number(seg.tracedFiber) || 1);
+        }
         /* Patch/nodeLink без кабеля: не сжимать веер до «жN = низ колонки» */
         if ((!seg.cableId || seg.kind === 'nodeLink') && paletteHint && paletteHint.fiberCount > total) {
             total = paletteHint.fiberCount;
@@ -853,13 +860,23 @@
             return node;
         }
 
+        function isThinTraceHop(fromType, toType, pendingKind, pendingThin) {
+            if (pendingThin || pendingKind === 'splitterLink' || pendingKind === 'oltLink') return true;
+            if (fromType === 'splitter' || toType === 'splitter') return true;
+            if (fromType === 'olt' || toType === 'olt') return true;
+            if (toType === 'onu' || toType === 'mediaConverter' || toType === 'radioBridge') return true;
+            return false;
+        }
+
         function pushHost(item) {
             var obj = item.object;
             if (!obj) return;
             var uid = getUid(obj) || ('n' + nodes.length);
-            if (lastHostIdx >= 0 && getUid(nodes[lastHostIdx].object) === getUid(obj) && !item.port) {
+            /* Тот же объект подряд (в т.ч. OLT после start+oltPortConnection) — не плодим вторую кассету */
+            if (lastHostIdx >= 0 && getUid(nodes[lastHostIdx].object) === getUid(obj)) {
                 if (item.port != null) nodes[lastHostIdx].port = item.port;
                 if (item.objectType === 'splitter') annotateSplitterNode(nodes[lastHostIdx], obj);
+                if (item.fromSplitterOutput != null) nodes[lastHostIdx].fromSplitterOutput = item.fromSplitterOutput;
                 return;
             }
             var node = {
@@ -876,9 +893,12 @@
             nodes.push(node);
             if (pending && lastHostIdx >= 0) {
                 var toIdx = nodes.length - 1;
-                var isSpLink = pending.kind === 'splitterLink' ||
-                    nodes[lastHostIdx].type === 'splitter' ||
-                    item.objectType === 'splitter';
+                var thinHop = isThinTraceHop(
+                    nodes[lastHostIdx].type,
+                    item.objectType,
+                    pending.kind,
+                    pending.thin
+                );
                 segments.push({
                     kind: pending.kind || 'cable',
                     fromIdx: lastHostIdx,
@@ -890,8 +910,8 @@
                     tracedFiber: pending.fiberNumber,
                     linkLabel: pending.linkLabel || null,
                     fibers: [],
-                    fiberCount: isSpLink ? 1 : 0,
-                    thin: !!isSpLink
+                    fiberCount: thinHop ? 1 : 0,
+                    thin: !!thinHop
                 });
                 pending = null;
             }
@@ -949,13 +969,47 @@
                     });
                 }
             } else if (item.type === 'oltPortConnection' && item.olt) {
+                /* Не рисуем OLT второй кассетой: помечаем узел и готовим тонкую связь (1 жила) */
+                if (lastHostIdx >= 0 && nodes[lastHostIdx].object &&
+                    getUid(nodes[lastHostIdx].object) === getUid(item.olt)) {
+                    if (item.portNumber != null) nodes[lastHostIdx].port = item.portNumber;
+                } else {
                     pushHost({
                         type: 'object',
                         objectType: 'olt',
-                    objectName: item.oltName || 'OLT',
+                        objectName: item.oltName || 'OLT',
                         object: item.olt,
-                    port: item.portNumber
-                });
+                        port: item.portNumber
+                    });
+                }
+                pending = {
+                    kind: 'oltLink',
+                    cableId: item.cableId || null,
+                    cableName: item.incoming
+                        ? 'Приход OLT'
+                        : ('PON порт ' + (item.portNumber != null ? item.portNumber : '')),
+                    cable: item.cableId ? findCableById(item.cableId) : null,
+                    fiberNumber: item.fiberNumber != null ? item.fiberNumber : 1,
+                    segmentLengthM: null,
+                    linkLabel: item.incoming
+                        ? 'приход'
+                        : ('PON п.' + (item.portNumber != null ? item.portNumber : '?')),
+                    thin: true
+                };
+            } else if (item.type === 'crossPortPatch') {
+                pending = {
+                    kind: 'nodeLink',
+                    cableId: null,
+                    cableName: item.intra || (item.fromCross && item.toCross &&
+                        getUid(item.fromCross) === getUid(item.toCross))
+                        ? ('Перемычка п.' + item.fromPort + '↔п.' + item.toPort)
+                        : ('Кроссировка п.' + item.fromPort + '→п.' + item.toPort),
+                    cable: null,
+                    fiberNumber: null,
+                    segmentLengthM: null,
+                    linkLabel: 'ODF',
+                    thin: true
+                };
             } else if (item.type === 'onuConnection' || item.type === 'splitterOutputToOnu') {
                 var onu = item.onu || item.onuObj;
                 if (onu) {
@@ -1261,6 +1315,12 @@
                 var prevFiber = ordered.length
                     ? ordered[ordered.length - 1].tracedFiber
                     : (segByFrom[gi] ? segByFrom[gi].tracedFiber : null);
+                var gapThin = isThinTraceHop(
+                    nodes[gi] && nodes[gi].type,
+                    nodes[gi + 1] && nodes[gi + 1].type,
+                    'nodeLink',
+                    false
+                );
                 ordered.push({
                 kind: 'nodeLink',
                     fromIdx: gi,
@@ -1269,10 +1329,13 @@
                     cableName: 'Связь',
                 cable: null,
                 lengthM: null,
-                    tracedFiber: prevFiber,
-                    linkLabel: 'продолжение',
+                    tracedFiber: prevFiber != null ? prevFiber : 1,
+                    linkLabel: gapThin && nodes[gi] && nodes[gi].type === 'olt'
+                        ? (nodes[gi].port != null ? ('PON п.' + nodes[gi].port) : 'PON')
+                        : 'продолжение',
                 fibers: [],
-                    fiberCount: 0
+                    fiberCount: gapThin ? 1 : 0,
+                    thin: !!gapThin
                 });
             }
         }
@@ -1408,8 +1471,12 @@
             var nextCableId = nextSeg ? nextSeg.cableId : null;
             var nextTraced = nextSeg && nextSeg.tracedFiber != null ? nextSeg.tracedFiber : null;
             var thinSeg = !!(seg.thin ||
+                seg.kind === 'oltLink' ||
                 (toHost && toHost.type === 'splitter') ||
-                (fromHost && fromHost.type === 'splitter'));
+                (fromHost && fromHost.type === 'splitter') ||
+                (fromHost && fromHost.type === 'olt') ||
+                (toHost && toHost.type === 'olt') ||
+                (toHost && (toHost.type === 'onu' || toHost.type === 'mediaConverter' || toHost.type === 'radioBridge')));
             /* Без кабеля (patch) — палитра с соседнего оптического участка */
             var hint = null;
             if (thinSeg) {
@@ -1617,7 +1684,7 @@
 
     /**
      * Drop кассета/муфта/сплиттер → МК/ONU/РМ одной жилой: не рисуем веер и вторую колонку.
-     * Терминал уходит в карточку КОНЕЦ, геометрия обрывается на хосте.
+     * Терминал уходит в карточку КОНЕЦ, геометрия обрывается на хосте (кросс/муфта остаются).
      */
     function peelTrailingDropTerminals(nodesIn, segmentsIn) {
         var nodes = (nodesIn || []).slice();
@@ -1627,7 +1694,8 @@
             var last = nodes[nodes.length - 1];
             var prev = nodes[nodes.length - 2];
             if (!last || !prev || !isDropTerminalType(last.type)) break;
-            if (!isFiberHostType(prev.type) && !isSplitterNode(prev)) break;
+            /* Снимаем только ONU/МК/РМ. Кросс/муфта/кассета/сплиттер в середине трассы остаются. */
+            if (!isFiberHostType(prev.type) && !isSplitterNode(prev) && prev.type !== 'olt') break;
             endCardNode = last;
             nodes.pop();
             if (segments.length) segments.pop();
@@ -2116,9 +2184,17 @@
             if (g.compact && g.hasOut && !g.hasIn) {
                 var fromX = startJoinX != null ? startJoinX : g.rightTip;
                 var startTr = pickTracedFibers(rightFibers, rightSeg)[0];
+                /* Прямой OLT→ONU без промежуточных хостов: линия до карточки КОНЕЦ */
+                var directToEnd = nodes.length === 1 && !rightSeg && endJoinX != null;
+                var toX = directToEnd ? endJoinX : g.rightTip;
+                if (directToEnd) emitTrunkSpan(fromX, toX, true);
                 pathBuf[3].push({
-                    d: 'M ' + fromX + ' ' + trunkY + ' L ' + g.rightTip + ' ' + trunkY,
-                    stroke: fiberOwnStroke(startTr),
+                    d: 'M ' + fromX + ' ' + trunkY + ' L ' + toX + ' ' + trunkY,
+                    stroke: fiberOwnStroke(startTr || {
+                        number: startFiberN || 1,
+                        color: colorForFiberNumber(null, startFiberN || 1),
+                        traced: true
+                    }),
                     traced: true,
                     opacity: 1,
                     width: 2.8,
@@ -2673,7 +2749,22 @@
         list.forEach(function (p) {
             var st = analyzePathStatus(p);
             var score = (p && p.length) || 0;
-            if (st.status === 'complete') score += 1000;
+            var hosts = 0;
+            var hasSplitter = false;
+            (p || []).forEach(function (it) {
+                if (!it) return;
+                if (it.type === 'object' && it.objectType === 'splitter') hasSplitter = true;
+                if ((it.type === 'object' || it.type === 'start') && it.objectType &&
+                    it.objectType !== 'support' && it.objectType !== 'attachment' &&
+                    it.objectType !== 'manhole') {
+                    hosts++;
+                }
+            });
+            /* GPON: ствол со сплиттером/кроссами важнее короткого OLT→ONU */
+            if (hasSplitter) score += 2500;
+            score += hosts * 45;
+            if (st.status === 'complete' && st.endpoint === 'onu') score += 700;
+            else if (st.status === 'complete') score += 400;
             if (score > bestScore) { bestScore = score; best = p; }
         });
         return best;
@@ -2862,7 +2953,7 @@
     }
 
     function buildTraceSchematicsHtml(paths) {
-        /* GPON (≥2 ONU) — отдельный веер; иначе обычная FiberBase + доп. КОНЕЦ сплиттера */
+        /* GPON / каскад сплиттеров — отдельный веер; иначе обычная FiberBase + доп. КОНЕЦ */
         if (global.FiberTraceGpon && typeof FiberTraceGpon.shouldUse === 'function' &&
             FiberTraceGpon.shouldUse(paths) &&
             typeof FiberTraceGpon.buildSchematicHtml === 'function') {
@@ -3267,6 +3358,7 @@
         getObjectIcon: getObjectIcon,
         compressPathForDisplay: compressPathForDisplay,
         analyzePathStatus: analyzePathStatus,
+        pickBestPath: pickBestPath,
         getPathEndpointLabel: getPathEndpointLabel,
         estimatePathDistanceM: estimatePathDistanceM,
         estimateSegmentDistanceM: estimateSegmentDistanceM,

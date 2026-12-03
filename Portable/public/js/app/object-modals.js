@@ -998,6 +998,19 @@ function buildCameraCardContent(obj, isEditMode, name) {
     return html;
 }
 
+/** Подпись жилы в порту OLT: только ж.N (+ имя кабеля, если задано). Ёмкость кабеля не показываем. */
+function formatOltPortFiberCableRef(cable, fiberNumber) {
+    var fiberPart = fiberNumber != null && fiberNumber !== '' ? ('ж.' + fiberNumber) : '';
+    if (!cable || !cable.properties) {
+        return fiberPart || '—';
+    }
+    var customName = String(cable.properties.get('cableName') || '').trim();
+    if (customName) {
+        return fiberPart ? (fiberPart + ' · «' + customName + '»') : ('«' + customName + '»');
+    }
+    return fiberPart || 'ВОЛС';
+}
+
 function buildOltIncomingFiberLabel(incomingFiber, cables) {
     if (!incomingFiber || !incomingFiber.cableId) return '— не задан';
     if (!isFiberExistingOnCable(incomingFiber.cableId, incomingFiber.fiberNumber)) {
@@ -1010,8 +1023,7 @@ function buildOltIncomingFiberLabel(incomingFiber, cables) {
                 cab.properties.get('uniqueId') === incomingFiber.cableId;
         });
     }
-    var desc = c ? (c.properties.get('cableName') || getCableDescription(c.properties.get('cableType'))) : incomingFiber.cableId;
-    var label = desc + ', волокно ' + incomingFiber.fiberNumber;
+    var label = formatOltPortFiberCableRef(c, incomingFiber.fiberNumber);
     if (incomingFiber.uplinkPortIndex != null) {
         var portIdx = parseInt(incomingFiber.uplinkPortIndex, 10);
         var typeLabel = 'SFP';
@@ -1061,7 +1073,8 @@ function buildOltPortFiberLabel(ass, cables) {
                 cab.properties.get('uniqueId') === ass.cableId;
         });
     }
-    return c ? (c.properties.get('cableName') || getCableDescription(c.properties.get('cableType'))) + ', ж.' + ass.fiberNumber : ass.cableId + '-' + ass.fiberNumber;
+    if (!c) return ass.cableId + '-' + ass.fiberNumber;
+    return formatOltPortFiberCableRef(c, ass.fiberNumber);
 }
 
 function getOltPortLabels(oltObj) {
@@ -1367,13 +1380,14 @@ function buildOltCardContent(obj, isEditMode, name) {
                 var upCable = objects.find(function(c) {
                     return c.properties && c.properties.get('type') === 'cable' && c.properties.get('uniqueId') === uport.connectedCableId;
                 });
-                var upCableName = upCable
-                    ? (upCable.properties.get('cableName') || (typeof getCableDescription === 'function' ? getCableDescription(upCable.properties.get('cableType')) : 'Кабель'))
-                    : 'Кабель';
                 if (uport.connectedFiberNumber != null) {
-                    html += '<span class="node-port-state-connected">Приход: ' + escapeHtml(upCableName) +
-                        ', ж.' + escapeHtml(String(uport.connectedFiberNumber)) + '</span>';
+                    // SFP uplink: в порт — одна жила; ёмкость кабеля не должна читаться как «4 волокна в порту»
+                    html += '<span class="node-port-state-connected">Приход: ' +
+                        escapeHtml(formatOltPortFiberCableRef(upCable, uport.connectedFiberNumber)) + '</span>';
                 } else {
+                    var upCableName = upCable
+                        ? (upCable.properties.get('cableName') || (typeof getCableDescription === 'function' ? getCableDescription(upCable.properties.get('cableType')) : 'Кабель'))
+                        : 'Кабель';
                     html += '<span class="node-port-state-connected">' + escapeHtml(upCableName) + '</span>';
                 }
             } else {
@@ -1390,15 +1404,19 @@ function buildOltCardContent(obj, isEditMode, name) {
                 html += '<button type="button" class="btn-olt-uplink-signal btn-olt-signal" data-port-index="' +
                     uport.portIndex + '">Уровень сигнала</button>';
             }
-            if (isEditMode && !hasCab && canConnectUplink) {
+            if (isEditMode && hasCab) {
+                html += '<button type="button" class="btn-disconnect-olt-uplink btn-olt-disconnect" data-port-index="' +
+                    uport.portIndex + '" title="' + (isIncomingPort ? 'Отключить приход' : 'Отключить кабель') + '">Отключить</button>';
+            } else if (isEditMode && !hasCab && canConnectUplink) {
                 html += '<button type="button" class="btn-olt-uplink-connect" data-port-index="' + uport.portIndex +
                     '" data-port-type="' + escapeHtml(uport.portType) + '" title="Проложить кабель с этого порта">Подключить</button>';
             } else if (!hasCab && !canConnectUplink) {
                 html += '<span class="node-port-status node-port-status--muted">Свободен</span>';
             }
-            if (isEditMode && !hasCab) {
+            if (isEditMode) {
                 html += '<button type="button" class="btn-olt-remove-port" data-port-index="' +
-                    uport.portIndex + '" title="Удалить порт" aria-label="Удалить порт">✕</button>';
+                    uport.portIndex + '" title="' + (hasCab ? 'Отключить и удалить порт' : 'Удалить порт') +
+                    '" aria-label="Удалить порт">✕</button>';
             }
             html += '</div></td></tr>';
         });
@@ -6343,6 +6361,20 @@ function setupModalEventListeners() {
                     }
                 } else if (typeof startOltUplinkFiberCable === 'function') {
                     startOltUplinkFiberCable(currentModalObject, portIndex);
+                }
+            });
+        });
+        modalInfo.querySelectorAll('.btn-disconnect-olt-uplink').forEach(function(btn) {
+            btn.addEventListener('click', function(e) {
+                e.stopPropagation();
+                if (!currentModalObject || currentModalObject.properties.get('type') !== 'olt') return;
+                var portIndex = parseInt(this.getAttribute('data-port-index'), 10);
+                if (typeof disconnectOltUplinkPort !== 'function') {
+                    if (typeof showWarning === 'function') showWarning('Функция отключения uplink не загружена', 'OLT');
+                    return;
+                }
+                if (disconnectOltUplinkPort(currentModalObject, portIndex)) {
+                    refreshObjectModal(currentModalObject);
                 }
             });
         });
